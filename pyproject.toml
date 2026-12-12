@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "web-intel-cli"
+version = "0.1.0"
+description = "Zero-dependency CLI for website intelligence: tech stack, RDAP/WHOIS, sitemaps and RSS feeds."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "tuonili" }]
+keywords = ["osint", "rdap", "whois", "sitemap", "rss", "technology-detection", "cli"]
+dependencies = []
+classifiers = [
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://tuonili.github.io/b2b-intel/"
+
+[project.scripts]
+web-intel = "web_intel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
