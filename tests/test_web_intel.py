@@ -1,4 +1,4 @@
-"""Offline unit tests for web-intel-cli: the four engines, the CLI and the SSRF guard.
+"""Offline unit tests for web-intel-cli: the five engines, the CLI and the SSRF guard.
 
 No test touches the network: every engine gets an in-memory fake transport, and the SSRF
 tests use a mock transport that must never be called.
@@ -17,8 +17,12 @@ import unittest
 import urllib.request
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from web_intel import __version__, cli, netguard
+from web_intel.dns.client import FALLBACK_ENDPOINT, PRIMARY_ENDPOINT, DohError, build_url, query_doh
+from web_intel.dns.main import detect_email_provider, normalize_domain, parse_txt
+from web_intel.dns.main import run_lookups as dns_lookups
 from web_intel.rdap.client import RdapNotFoundError
 from web_intel.rdap.main import classify_query, run_lookups, validate_input
 from web_intel.rss.main import normalize_input
@@ -509,6 +513,283 @@ class CliTests(OfflineTestCase):
                               stderr=subprocess.PIPE, universal_newlines=True, env=env, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(__version__, proc.stdout)
+
+
+# --------------------------------------------------------------------------- dns
+
+DOH_ZONE = {
+    ('example.com', 'A'): [(1, '93.184.215.14')],
+    ('example.com', 'AAAA'): [(28, '2606:2800:21f:cb07:6820:80da:af6b:8b2c')],
+    ('example.com', 'MX'): [(15, '10 alt1.aspmx.l.google.com.'), (15, '1 aspmx.l.google.com.')],
+    ('example.com', 'TXT'): [(16, '"google-site-verification=abc123"'),
+                             (16, '"v=spf1 include:_spf.google.com ~all"')],
+    ('example.com', 'NS'): [(2, 'A.IANA-SERVERS.NET.'), (2, 'b.iana-servers.net.')],
+    ('_dmarc.example.com', 'TXT'): [(16, '"v=DMARC1; p=reject; " "rua=mailto:dmarc@example.com"')],
+    ('www.example.com', 'A'): [(5, 'example.com.'), (1, '93.184.215.14')],
+    ('www.example.com', 'CNAME'): [(5, 'example.com.')],
+    ('contoso.com', 'MX'): [(15, '0 contoso-com.mail.protection.outlook.com.')],
+    ('contoso.com', 'TXT'): [(16, '"v=spf1 include:spf.protection.outlook.com -all"')],
+    ('proton-user.com', 'MX'): [(15, '20 mailsec.protonmail.ch.'), (15, '10 mail.protonmail.ch.')],
+    ('cf-user.com', 'MX'): [(15, '86 route3.mx.cloudflare.net.'), (15, '12 route1.mx.cloudflare.net.')],
+}
+
+
+def doh_transport(zone=None, calls=None, primary=None):
+    """Fake DoH JSON API; ``primary`` makes cloudflare-dns.com fail (HTTP status or exception)."""
+    zone = DOH_ZONE if zone is None else zone
+    known = {name for name, _rtype in zone}
+
+    def transport(url, timeout=15):
+        if calls is not None:
+            calls.append(url)
+        parts = urlsplit(url)
+        if primary is not None and parts.hostname == 'cloudflare-dns.com':
+            if isinstance(primary, BaseException):
+                raise primary
+            return primary, 'service unavailable'
+        params = parse_qs(parts.query)
+        name, rtype = params['name'][0], params['type'][0]
+        answers = [{'name': name + '.', 'type': code, 'TTL': 300, 'data': data}
+                   for code, data in zone.get((name, rtype), [])]
+        return 200, json.dumps({'Status': 0 if name in known else 3, 'Answer': answers})
+    return transport
+
+
+def failing_doh_transport(calls):
+    def transport(url, timeout=15):
+        calls.append(url)
+        raise OSError('network unreachable')
+    return transport
+
+
+class DnsEngineTests(OfflineTestCase):
+    def test_normalize_domain_accepts_domains_and_urls(self):
+        cases = {
+            'https://Sub.Example.com:8443/path?q=1#frag': 'sub.example.com',
+            'example.com.': 'example.com',
+            'EXAMPLE.com/about': 'example.com',
+            'http://user@www.example.com./': 'www.example.com',
+            'bücher.de': 'xn--bcher-kva.de',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(normalize_domain(text), expected)
+        for bad in ('', '   ', 'not a domain!!', 'https:///no-host', '-bad-.com', 'a..b.com'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                normalize_domain(bad)
+
+    def test_build_url_matches_doh_json_api(self):
+        self.assertEqual(build_url(PRIMARY_ENDPOINT, 'example.com', 'MX'),
+                         'https://cloudflare-dns.com/dns-query?name=example.com&type=MX')
+        self.assertEqual(build_url(FALLBACK_ENDPOINT, '_dmarc.example.com', 'TXT'),
+                         'https://dns.google/resolve?name=_dmarc.example.com&type=TXT')
+
+    def test_lookup_extracts_records_spf_dmarc_and_provider(self):
+        calls = []
+        [record] = dns_lookups(['https://example.com/about'], transport=doh_transport(calls=calls))
+        self.assertEqual(record['query'], 'https://example.com/about')
+        self.assertEqual(record['domain'], 'example.com')
+        self.assertTrue(record['found'])
+        self.assertEqual(record['status'], 'NOERROR')
+        self.assertEqual(record['a'], ['93.184.215.14'])
+        self.assertEqual(record['aaaa'], ['2606:2800:21f:cb07:6820:80da:af6b:8b2c'])
+        self.assertEqual(record['cname'], [])
+        self.assertEqual(record['ns'], ['a.iana-servers.net', 'b.iana-servers.net'])
+        self.assertEqual(record['mx'], [{'priority': 1, 'host': 'aspmx.l.google.com'},
+                                        {'priority': 10, 'host': 'alt1.aspmx.l.google.com'}])
+        self.assertIn('google-site-verification=abc123', record['txt'])
+        self.assertEqual(record['spf'], 'v=spf1 include:_spf.google.com ~all')
+        self.assertEqual(record['dmarc'], 'v=DMARC1; p=reject; rua=mailto:dmarc@example.com')
+        self.assertTrue(record['hasSpf'])
+        self.assertTrue(record['hasDmarc'])
+        self.assertEqual(record['emailProvider'], 'Google Workspace')
+        self.assertNotIn('error', record)
+        self.assertNotIn('errors', record)
+        self.assertEqual(len(calls), 7)
+        self.assertTrue(all(url.startswith('https://cloudflare-dns.com/dns-query?name=') for url in calls))
+        self.assertIn('https://cloudflare-dns.com/dns-query?name=_dmarc.example.com&type=TXT', calls)
+
+    def test_cname_hops_are_not_reported_as_addresses(self):
+        [record] = dns_lookups(['www.example.com'], transport=doh_transport())
+        self.assertEqual(record['a'], ['93.184.215.14'])
+        self.assertEqual(record['cname'], ['example.com'])
+        self.assertIsNone(record['spf'])
+        self.assertIsNone(record['dmarc'])
+        self.assertFalse(record['hasSpf'])
+        self.assertFalse(record['hasDmarc'])
+        self.assertIsNone(record['emailProvider'])
+
+    def test_falls_back_to_google_when_primary_fails(self):
+        for primary in (503, OSError('connection reset')):
+            with self.subTest(primary=repr(primary)):
+                calls = []
+                [record] = dns_lookups(['example.com'], transport=doh_transport(calls=calls, primary=primary))
+                self.assertTrue(record['found'])
+                self.assertEqual(record['spf'], 'v=spf1 include:_spf.google.com ~all')
+                self.assertTrue(record['hasDmarc'])
+                self.assertNotIn('errors', record)
+                self.assertEqual(len(calls), 14)
+                self.assertEqual(calls[0], 'https://cloudflare-dns.com/dns-query?name=example.com&type=A')
+                self.assertEqual(calls[1], 'https://dns.google/resolve?name=example.com&type=A')
+                self.assertIn('https://dns.google/resolve?name=example.com&type=MX', calls)
+
+    def test_all_endpoints_failing_yields_error_record(self):
+        calls = []
+        with self.assertRaises(DohError) as ctx:
+            query_doh('example.com', 'A', transport=failing_doh_transport(calls))
+        self.assertIn('cloudflare-dns.com', ctx.exception.reason)
+        self.assertIn('dns.google', ctx.exception.reason)
+        [record] = dns_lookups(['example.com'], transport=failing_doh_transport(calls))
+        self.assertEqual(record['domain'], 'example.com')
+        self.assertFalse(record['found'])
+        self.assertTrue(record['error'].startswith('doh_failed'))
+
+    def test_nxdomain_is_not_found_without_error(self):
+        [record] = dns_lookups(['missing.example'], transport=doh_transport())
+        self.assertFalse(record['found'])
+        self.assertEqual(record['status'], 'NXDOMAIN')
+        self.assertNotIn('error', record)
+
+    def test_parse_txt_joins_chunks_and_unescapes(self):
+        self.assertEqual(parse_txt('"v=spf1 " "-all"'), 'v=spf1 -all')
+        self.assertEqual(parse_txt(r'"caf\195\169 \"ok\""'), 'café "ok"')
+        self.assertEqual(parse_txt('plain text'), 'plain text')
+
+    def test_email_provider_detection(self):
+        expected = {
+            'example.com': 'Google Workspace',
+            'contoso.com': 'Microsoft 365',
+            'proton-user.com': 'Proton Mail',
+            'cf-user.com': 'Cloudflare Email Routing',
+        }
+        records = dns_lookups(list(expected), transport=doh_transport())
+        self.assertEqual({r['domain']: r['emailProvider'] for r in records}, expected)
+        self.assertEqual([r['domain'] for r in records], list(expected))
+        self.assertEqual([m['priority'] for m in records[3]['mx']], [12, 86])
+        self.assertEqual(detect_email_provider([], 'v=spf1 include:_spf.google.com ~all'), 'Google Workspace')
+        self.assertEqual(detect_email_provider(['mx1.example.net'], 'v=spf1 include:spf.protection.outlook.com -all'),
+                         'Microsoft 365')
+        self.assertEqual(detect_email_provider(['eu-smtp-inbound-1.mimecast.com'], None), 'Mimecast')
+        self.assertEqual(detect_email_provider(['mx.zoho.eu'], None), 'Zoho Mail')
+        self.assertIsNone(detect_email_provider(['mail.notmimecast.com'], 'v=spf1 -all'))
+
+    def test_dedupes_targets_resolving_to_the_same_domain(self):
+        records = dns_lookups(['example.com', 'https://EXAMPLE.com/x'], transport=doh_transport())
+        self.assertEqual(len(records), 1)
+
+    def test_blocks_private_and_local_domains_without_network(self):
+        transport = blocked_transport()
+        queries = ['http://127.0.0.1/', '10.0.0.5', '[::1]', 'http://169.254.169.254/latest/meta-data/',
+                   'printer.local', 'https://metadata.google.internal/computeMetadata/v1/', 'localhost',
+                   '8.8.8.8', 'not a domain!!']
+        records = dns_lookups(queries, transport=transport)
+        self.assertEqual([r['query'] for r in records], queries)
+        for record in records:
+            with self.subTest(query=record['query']):
+                self.assertFalse(record['found'])
+                self.assertIn('domain', record)
+        self.assertTrue(all(r['error'].startswith('blocked_domain') for r in records[:-1]))
+        self.assertTrue(records[-1]['error'].startswith('invalid_query'))
+        transport.assert_not_called()
+
+    def test_env_override_allows_local_names_but_not_ip_literals(self):
+        calls = []
+        with mock.patch.dict(os.environ, {netguard.ALLOW_PRIVATE_ENV: '1'}):
+            local, ip = dns_lookups(['printer.local', '10.0.0.5'], transport=doh_transport(calls=calls))
+        self.assertNotIn('error', local)
+        self.assertEqual(local['status'], 'NXDOMAIN')
+        self.assertTrue(ip['error'].startswith('blocked_domain'))
+        self.assertTrue(calls)
+        self.assertTrue(all('printer.local' in url for url in calls))
+
+
+class DnsCliTests(OfflineTestCase):
+    def test_dns_jsonl_output(self):
+        code, out, _ = run_cli(['dns', 'example.com', 'contoso.com', '--format', 'jsonl'],
+                               {'dns': doh_transport()})
+        self.assertEqual(code, 0)
+        self.assertTrue(out.endswith('\n'))
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2)
+        records = [json.loads(line) for line in lines]
+        self.assertEqual([r['domain'] for r in records], ['example.com', 'contoso.com'])
+        self.assertEqual(records[1]['emailProvider'], 'Microsoft 365')
+        for line, record in zip(lines, records):
+            self.assertEqual(line, json.dumps(record, ensure_ascii=False, separators=(',', ':')))
+
+    def test_to_jsonl_empty_and_unicode(self):
+        self.assertEqual(cli.to_jsonl([]), '')
+        self.assertEqual(cli.to_jsonl([{'name': 'café'}, {'n': 1}]), '{"name":"café"}\n{"n":1}\n')
+
+    def test_dns_csv_embeds_mx_as_json(self):
+        code, out, _ = run_cli(['dns', 'example.com', '--format', 'csv'], {'dns': doh_transport()})
+        self.assertEqual(code, 0)
+        [row] = list(csv.DictReader(io.StringIO(out)))
+        self.assertEqual(row['a'], '93.184.215.14')
+        self.assertEqual(row['hasSpf'], 'true')
+        self.assertEqual(json.loads(row['mx'])[0]['host'], 'aspmx.l.google.com')
+
+    def test_dns_blocks_private_targets(self):
+        transport = blocked_transport()
+        code, out, _ = run_cli(['dns', 'http://127.0.0.1/', 'printer.local'], {'dns': transport})
+        self.assertEqual(code, 0)
+        records = json.loads(out)
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all(not r['found'] and r['error'].startswith('blocked_domain') for r in records))
+        transport.assert_not_called()
+
+    def test_targets_file_merges_with_positional_and_dedupes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'targets.txt')
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('# domains to check\n\ncontoso.com\n  example.com  \n# done\ncontoso.com\n')
+            code, out, _ = run_cli(['dns', 'example.com', '--targets-file', path, '--format', 'jsonl'],
+                                   {'dns': doh_transport()})
+        self.assertEqual(code, 0)
+        self.assertEqual([json.loads(line)['query'] for line in out.splitlines()], ['example.com', 'contoso.com'])
+
+    def test_targets_file_from_stdin(self):
+        stdin = io.StringIO('example.com\n# comment\n\nproton-user.com\n')
+        with mock.patch.object(sys, 'stdin', stdin):
+            code, out, _ = run_cli(['dns', '--targets-file', '-', '--format', 'jsonl'], {'dns': doh_transport()})
+        self.assertEqual(code, 0)
+        self.assertEqual([json.loads(line)['emailProvider'] for line in out.splitlines()],
+                         ['Google Workspace', 'Proton Mail'])
+
+    def test_targets_file_works_for_other_subcommands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'queries.txt')
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('example.com\n8.8.8.8\n')
+            code, out, _ = run_cli(['rdap', '--targets-file', path], {'rdap': rdap_transport()})
+        self.assertEqual(code, 0)
+        records = json.loads(out)
+        self.assertEqual({r['query'] for r in records}, {'example.com', '8.8.8.8'})
+        self.assertTrue(all(r['found'] for r in records))
+
+    def test_missing_targets_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = os.path.join(tmp, 'empty.txt')
+            with open(empty, 'w', encoding='utf-8') as handle:
+                handle.write('# nothing here\n\n')
+            for argv in (['dns'], ['rss', '--targets-file', empty],
+                         ['tech', '--targets-file', os.path.join(tmp, 'missing.txt')]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as ctx:
+                    run_cli(argv)
+                self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(cli.CliError):
+            cli.resolve_targets([], None)
+        self.assertEqual(cli.resolve_targets(['a', ' b ', 'a', '']), ['a', 'b'])
+
+    def test_version_is_0_2_0(self):
+        self.assertEqual(__version__, '0.2.0')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            cli.main(['--version'])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), 'web-intel 0.2.0')
+        pyproject = (SRC_DIR.parent / 'pyproject.toml').read_text(encoding='utf-8')
+        self.assertIn('version = "0.2.0"', pyproject)
 
 
 if __name__ == '__main__':

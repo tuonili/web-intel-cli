@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-intel-cli"
-version = "0.1.0"
-description = "Zero-dependency CLI for website intelligence: tech stack, RDAP/WHOIS, sitemaps and RSS feeds."
+version = "0.2.0"
+description = "Zero-dependency CLI for website intelligence: tech stack, RDAP/WHOIS, DNS (DoH) with SPF/DMARC/MX enrichment, sitemaps and RSS feeds."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "tuonili" }]
-keywords = ["osint", "rdap", "whois", "sitemap", "rss", "technology-detection", "cli"]
+keywords = ["osint", "rdap", "whois", "sitemap", "rss", "technology-detection", "dns", "doh", "spf", "dmarc", "cli"]
 dependencies = []
 classifiers = [
     "Environment :: Console",
@@ -19,6 +19,9 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Topic :: Internet :: WWW/HTTP",
     "Topic :: Utilities",
 ]

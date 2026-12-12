@@ -1,8 +1,9 @@
-"""Command-line interface: ``web-intel tech|rdap|sitemap|rss``.
+"""Command-line interface: ``web-intel tech|rdap|dns|sitemap|rss``.
 
-Each subcommand maps its arguments onto the input dict of one engine, runs it and
-writes the resulting records as JSON (default) or flattened CSV to stdout or ``--out``.
-Per-target failures are reported as error records, not as a non-zero exit code.
+Each subcommand maps its arguments onto the input dict of one engine, runs it and writes
+the resulting records as JSON (default), JSON Lines or flattened CSV to stdout or ``--out``.
+Targets come from positional arguments and/or ``--targets-file`` (one per line, ``-`` reads
+stdin). Per-target failures are reported as error records, not as a non-zero exit code.
 """
 from __future__ import annotations
 
@@ -23,6 +24,8 @@ Transports = Mapping[str, Callable[..., Any]]
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
+
+FORMATS = ('json', 'jsonl', 'csv')
 
 
 class CliError(Exception):
@@ -72,6 +75,14 @@ def run_rdap(queries: Sequence[str], timeout: int = 15,
     return run_lookups(validated, transport=use_transport, sleep=sleep) + invalid
 
 
+def run_dns(targets: Sequence[str], timeout: int = 15, concurrency: int = 4,
+            transport: Optional[Callable[..., Any]] = None) -> List[Record]:
+    """DNS-over-HTTPS lookups (A/AAAA/MX/TXT/NS/CNAME + DMARC) with SPF / email-provider enrichment."""
+    from .dns.main import run_lookups
+
+    return run_lookups(targets, transport=transport, timeout=float(timeout), concurrency=concurrency)
+
+
 def run_sitemap(targets: Sequence[str], max_results: int = 500, max_depth: int = 3, timeout: int = 15,
                 transport: Optional[Callable[..., Any]] = None,
                 sleep: Optional[Callable[[float], None]] = None) -> List[Record]:
@@ -115,10 +126,52 @@ def _dispatch(args: argparse.Namespace, transport: Optional[Callable[..., Any]])
         return run_tech(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
     if args.command == 'rdap':
         return run_rdap(args.targets, timeout=args.timeout, transport=transport)
+    if args.command == 'dns':
+        return run_dns(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
     if args.command == 'sitemap':
         return run_sitemap(args.targets, max_results=args.max_results, max_depth=args.max_depth,
                            timeout=args.timeout, transport=transport)
     return run_rss(args.targets, max_items=args.max_items, timeout=args.timeout, transport=transport)
+
+
+# --------------------------------------------------------------------------- targets
+
+
+def parse_target_lines(text: str) -> List[str]:
+    """One target per line; blank lines and lines starting with ``#`` are ignored."""
+    targets: List[str] = []
+    for line in text.lstrip('﻿').splitlines():
+        line = line.strip()
+        if line and not line.startswith('#'):
+            targets.append(line)
+    return targets
+
+
+def read_targets_file(path: str) -> List[str]:
+    """Read targets from ``path`` (``-`` reads ``sys.stdin``)."""
+    try:
+        if path == '-':
+            text = sys.stdin.read()
+        else:
+            with open(os.path.expanduser(path), encoding='utf-8-sig') as handle:
+                text = handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CliError(f'cannot read targets file {path!r}: {exc}') from exc
+    return parse_target_lines(text)
+
+
+def resolve_targets(positional: Optional[Sequence[str]], targets_file: Optional[str] = None) -> List[str]:
+    """Merge positional targets and ``--targets-file`` lines, de-duplicated in order.
+
+    Raises :class:`CliError` when no target is left.
+    """
+    merged = [str(target).strip() for target in (positional or []) if str(target).strip()]
+    if targets_file:
+        merged.extend(read_targets_file(targets_file))
+    targets = list(dict.fromkeys(merged))
+    if not targets:
+        raise CliError('no targets given: pass them as arguments or with --targets-file')
+    return targets
 
 
 # --------------------------------------------------------------------------- output
@@ -180,6 +233,20 @@ def to_json(records: Sequence[Any]) -> str:
     return json.dumps(list(records), ensure_ascii=False, indent=2, default=str) + '\n'
 
 
+def to_jsonl(records: Sequence[Any]) -> str:
+    """JSON Lines: one compact object per line, ``\\n``-terminated (empty string for no records)."""
+    return ''.join(json.dumps(record, ensure_ascii=False, separators=(',', ':'), default=str) + '\n'
+                   for record in records)
+
+
+def render_records(records: Sequence[Any], fmt: str) -> str:
+    if fmt == 'csv':
+        return to_csv(records)
+    if fmt == 'jsonl':
+        return to_jsonl(records)
+    return to_json(records)
+
+
 def write_output(text: str, out: Optional[str]) -> None:
     """Write to ``out`` (parent folders are created) or to stdout when ``out`` is empty or ``-``."""
     if out and out != '-':
@@ -208,7 +275,8 @@ def _positive_int(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='web-intel',
-        description='Zero-dependency website intelligence: tech stack, RDAP/WHOIS, sitemaps and feeds.',
+        description='Zero-dependency website intelligence: tech stack, RDAP/WHOIS, DNS (DoH), '
+                    'sitemaps and feeds.',
         epilog='More tools: https://tuonili.github.io/b2b-intel/',
     )
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -216,10 +284,13 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--timeout', type=_positive_int, default=15, metavar='SECS',
                         help='per-request timeout in seconds (default: 15)')
-    common.add_argument('--format', choices=('json', 'csv'), default='json',
-                        help='output format (default: json)')
+    common.add_argument('--format', choices=FORMATS, default='json',
+                        help='output format: json array, jsonl (one object per line) or csv (default: json)')
     common.add_argument('--out', metavar='PATH', default=None,
                         help='write output to PATH instead of stdout')
+    common.add_argument('--targets-file', metavar='PATH', default=None,
+                        help="read more targets from PATH, one per line (blank lines and '#' comments "
+                             "are ignored; '-' reads stdin)")
     common.add_argument('-v', '--verbose', action='store_true', help='log progress to stderr')
 
     sub = parser.add_subparsers(dest='command', metavar='COMMAND')
@@ -228,18 +299,27 @@ def build_parser() -> argparse.ArgumentParser:
     tech = sub.add_parser('tech', parents=[common], help='detect technology stack & security headers',
                           description='Detect the technology stack, security headers, social links and '
                                       'contact emails of websites.')
-    tech.add_argument('targets', nargs='+', metavar='URL')
+    tech.add_argument('targets', nargs='*', metavar='URL')
     tech.add_argument('--concurrency', type=_positive_int, default=8, metavar='N',
                       help='parallel requests (default: 8, max 32)')
 
     rdap = sub.add_parser('rdap', parents=[common], help='RDAP/WHOIS lookups for domains, IPs and ASNs',
                           description='RDAP lookups. Queries may be domains, URLs, IPv4/IPv6 addresses, '
                                       'CIDR blocks or ASNs (AS15169).')
-    rdap.add_argument('targets', nargs='+', metavar='QUERY')
+    rdap.add_argument('targets', nargs='*', metavar='QUERY')
+
+    dns = sub.add_parser('dns', parents=[common],
+                         help='DNS records, SPF/DMARC and email provider via DNS-over-HTTPS',
+                         description='DNS-over-HTTPS lookups (A, AAAA, MX, TXT, NS, CNAME and the '
+                                     '_dmarc TXT record) with SPF, DMARC and email-provider detection. '
+                                     'Targets may be domains or URLs.')
+    dns.add_argument('targets', nargs='*', metavar='DOMAIN')
+    dns.add_argument('--concurrency', type=_positive_int, default=4, metavar='N',
+                     help='domains looked up in parallel (default: 4, max 16)')
 
     sitemap = sub.add_parser('sitemap', parents=[common], help='extract URLs from robots.txt & sitemaps',
                              description='Extract URLs from robots.txt and XML sitemaps (indexes, gzip).')
-    sitemap.add_argument('targets', nargs='+', metavar='URL')
+    sitemap.add_argument('targets', nargs='*', metavar='URL')
     sitemap.add_argument('--max-results', type=_positive_int, default=500, metavar='N',
                          help='maximum URL records (default: 500)')
     sitemap.add_argument('--max-depth', type=_positive_int, default=3, metavar='N',
@@ -247,7 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     rss = sub.add_parser('rss', parents=[common], help='scrape RSS / Atom / JSON feeds',
                          description='Scrape RSS, Atom and JSON feeds; HTML pages are searched for feeds.')
-    rss.add_argument('targets', nargs='+', metavar='URL')
+    rss.add_argument('targets', nargs='*', metavar='URL')
     rss.add_argument('--max-items', type=_positive_int, default=50, metavar='N',
                      help='maximum items per feed (default: 50)')
     return parser
@@ -257,17 +337,24 @@ def main(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transport
     """Entry point of the ``web-intel`` console script; returns the process exit code.
 
     ``transports`` maps a subcommand name to a fake network transport (used by the tests).
+    A command without any target (positional or ``--targets-file``) exits with code 2, like
+    other usage errors.
     """
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format='%(levelname)s %(name)s: %(message)s')
+    try:
+        args.targets = resolve_targets(args.targets, args.targets_file)
+    except CliError as exc:
+        sys.stderr.write(f'web-intel {args.command}: error: {exc}\n')
+        raise SystemExit(EXIT_USAGE) from None
     transport = (transports or {}).get(args.command)
     try:
         records = _dispatch(args, transport)
     except (CliError, ValueError) as exc:
         sys.stderr.write(f'web-intel {args.command}: error: {exc}\n')
         return EXIT_USAGE
-    text = to_csv(records) if args.format == 'csv' else to_json(records)
+    text = render_records(records, args.format)
     try:
         write_output(text, args.out)
     except OSError as exc:

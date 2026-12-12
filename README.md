@@ -7,13 +7,15 @@ Python standard library (Python 3.9+):
 |-----------|--------------|
 | `tech`    | Technology stack, security-header audit, TLS info, social links and contact emails of a website |
 | `rdap`    | RDAP/WHOIS registration data for domains, IPv4/IPv6 addresses, CIDR blocks and ASNs |
+| `dns`     | DNS records over DNS-over-HTTPS (A, AAAA, MX, TXT, NS, CNAME) with SPF, DMARC and email-provider detection |
 | `sitemap` | URLs from `robots.txt` and XML sitemaps (sitemap indexes, gzip) |
 | `rss`     | Items from RSS, Atom and JSON Feed, with feed auto-discovery from HTML pages |
 
 All fetches go through a shared SSRF guard: loopback, private (RFC 1918 / ULA), link-local
 (including cloud metadata `169.254.169.254`), CGNAT, multicast and reserved addresses, legacy
 numeric IPv4 spellings and local hostnames (`localhost`, `*.local`, `*.internal`, ...) are
-refused, including when a redirect points at them.
+refused, including when a redirect points at them. `dns` applies the same rules to its
+targets and also rejects IP literals before any DoH request is made.
 
 More B2B data tools: <https://tuonili.github.io/b2b-intel/>
 
@@ -42,13 +44,15 @@ PYTHONPATH=src python3 -m web_intel --help
 
 ## Usage
 
-Every subcommand takes one or more targets plus these common options:
+Every subcommand takes one or more targets (positional arguments and/or `--targets-file`)
+plus these common options:
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--timeout SECS` | `15` | Per-request timeout |
-| `--format json\|csv` | `json` | Output format |
+| `--format json\|jsonl\|csv` | `json` | Output format |
 | `--out PATH` | stdout | Write the output to a file |
+| `--targets-file PATH` | - | Read more targets, one per line (`-` reads stdin) |
 | `-v`, `--verbose` | off | Log progress to stderr |
 
 ### tech
@@ -63,6 +67,20 @@ Queries can be domains, URLs (the host is used), IP addresses, CIDR blocks or AS
 
 ```bash
 web-intel rdap example.com 8.8.8.8 2001:4860:4860::8888 AS15169 --format csv --out rdap.csv
+```
+
+### dns
+
+Targets can be domains or URLs (`https://sub.example.com/path` is looked up as
+`sub.example.com`). Each domain is resolved through Cloudflare DoH
+(`https://cloudflare-dns.com/dns-query`), falling back to Google Public DNS
+(`https://dns.google/resolve`) when Cloudflare fails. Besides the raw records, every result
+carries `spf`, `dmarc` (from `_dmarc.<domain>`), `hasSpf`, `hasDmarc` and `emailProvider`
+(Google Workspace, Microsoft 365, Cloudflare Email Routing, Proton Mail, Zoho Mail,
+Fastmail, Mimecast, Proofpoint, inferred from MX and SPF hosts).
+
+```bash
+web-intel dns example.com https://www.python.org/about/ --format jsonl
 ```
 
 ### sitemap
@@ -80,6 +98,17 @@ Targets can be feed URLs or regular web pages that advertise a feed.
 
 ```bash
 web-intel rss https://blog.python.org --max-items 20 --format csv --out posts.csv
+```
+
+### Batch input
+
+`--targets-file` works with every subcommand. Blank lines and lines starting with `#` are
+ignored, and targets given both ways are de-duplicated (order preserved).
+
+```bash
+web-intel dns --targets-file domains.txt --format jsonl --out dns.jsonl
+cut -d, -f1 leads.csv | web-intel rdap --targets-file - --format csv
+web-intel tech https://example.com --targets-file more-sites.txt
 ```
 
 ## Output
@@ -108,23 +137,33 @@ JSON (default) is an array of records. Example for `web-intel rdap example.com`
 ]
 ```
 
+`--format jsonl` writes one compact JSON object per line, which suits streaming and large
+batches (`web-intel dns ... --format jsonl | jq -c 'select(.hasDmarc | not)'`). Example
+`dns` line (illustrative, abridged):
+
+```json
+{"domain":"example.com","query":"example.com","found":true,"mx":[{"priority":1,"host":"aspmx.l.google.com"}],"spf":"v=spf1 include:_spf.google.com ~all","dmarc":"v=DMARC1; p=reject","emailProvider":"Google Workspace","hasSpf":true,"hasDmarc":true}
+```
+
 With `--format csv`, nested objects become dotted columns (`events.registration`), lists of
-plain values are joined with `; ` and lists of objects (e.g. `technologies`) are embedded as
-compact JSON.
+plain values are joined with `; ` and lists of objects (e.g. `technologies`, `mx`) are
+embedded as compact JSON.
 
 A target that fails (DNS error, HTTP error, blocked URL, ...) becomes an error record in the
 output, so one bad target never aborts a batch.
 
-Exit codes: `0` success, `1` the output file could not be written, `2` invalid arguments.
+Exit codes: `0` success, `1` the output file could not be written, `2` invalid arguments
+(including no targets at all).
 
 ## Environment
 
 `WEB_INTEL_ALLOW_PRIVATE_NETWORK=1` turns off the private-host checks for local development
-(the http/https scheme check still applies).
+(the http/https scheme check still applies, and `dns` still rejects IP literals).
 
 ## Development
 
-The test suite is fully offline (fake transports, no network access):
+The test suite is fully offline (fake transports, no network access) and runs in GitHub
+Actions on Python 3.9, 3.11 and 3.12:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
