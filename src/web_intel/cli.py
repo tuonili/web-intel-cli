@@ -1,6 +1,7 @@
-"""Command-line interface: ``web-intel tech|rdap|dns|sitemap|rss``.
+"""Command-line interface: ``web-intel audit|tech|rdap|dns|sitemap|rss``.
 
-Each subcommand maps its arguments onto the input dict of one engine, runs it and writes
+``audit`` runs the ``tech``, ``dns`` and ``rdap`` engines for every target and merges them
+into one record per target. Every other subcommand maps its arguments onto the input dict of one engine, runs it and writes
 the resulting records as JSON (default), JSON Lines or flattened CSV to stdout or ``--out``.
 Targets come from positional arguments and/or ``--targets-file`` (one per line, ``-`` reads
 stdin). Per-target failures are reported as error records, not as a non-zero exit code.
@@ -14,12 +15,16 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import __version__
+from .netguard import blocked_url_reason
 
 Record = Dict[str, Any]
 Transports = Mapping[str, Callable[..., Any]]
+
+log = logging.getLogger(__name__)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -121,7 +126,148 @@ def run_rss(targets: Sequence[str], max_items: int = 50, timeout: int = 15,
     return run_scrape(raw, transport=transport, sleep=sleep)
 
 
-def _dispatch(args: argparse.Namespace, transport: Optional[Callable[..., Any]]) -> List[Record]:
+# --------------------------------------------------------------------------- audit
+
+AUDIT_ENGINES = ('tech', 'dns', 'rdap')
+MAX_AUDIT_CONCURRENCY = 16
+EngineResult = Tuple[Optional[Record], Optional[str]]
+
+
+def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+def normalize_audit_target(target: Any) -> Tuple[str, str]:
+    """Return ``(url, domain)`` for one ``audit`` target.
+
+    A bare domain (or IP) becomes ``https://<host>``; an explicit ``http://`` or ``https://``
+    URL is kept as given. ``domain`` is the lower-case, punycoded host without port or path.
+    Raises ``ValueError`` for empty input, other schemes or hosts that are not valid names.
+    """
+    from .dns.main import normalize_domain
+
+    text = target.strip() if isinstance(target, str) else ''
+    if not text:
+        raise ValueError('empty target')
+    explicit = '://' in text
+    if explicit and text.split('://', 1)[0].lower() not in ('http', 'https'):
+        raise ValueError(f'only http(s) URLs are allowed: {text!r}')
+    domain = normalize_domain(text)
+    if explicit:
+        return text, domain
+    return (f'https://[{domain}]' if ':' in domain else f'https://{domain}'), domain
+
+
+def _rdap_candidates(domain: str) -> List[str]:
+    """``www.example.com`` -> ``["www.example.com", "example.com"]``; IPs are looked up as-is."""
+    from .netguard import parse_ip
+
+    if parse_ip(domain) is not None:
+        return [domain]
+    labels = domain.split('.')
+    return ['.'.join(labels[index:]) for index in range(max(1, len(labels) - 1))]
+
+
+def _audit_tech(url: str, timeout: int, transport: Optional[Callable[..., Any]]) -> EngineResult:
+    records = run_tech([url], timeout=timeout, concurrency=1, transport=transport)
+    if not records:
+        return None, 'no_result'
+    record = records[0]
+    if record.get('status') == 'error':
+        message = record.get('errorMessage') or ''
+        return record, f"{record.get('errorCategory') or 'error'}: {message}".rstrip(': ')
+    return record, None
+
+
+def _audit_dns(domain: str, timeout: int, transport: Optional[Callable[..., Any]]) -> EngineResult:
+    records = run_dns([domain], timeout=timeout, concurrency=1, transport=transport)
+    if not records:
+        return None, 'no_result'
+    record = records[0]
+    return record, record.get('error') or None
+
+
+def _audit_rdap(domain: str, timeout: int, transport: Optional[Callable[..., Any]]) -> EngineResult:
+    """RDAP for the host, falling back to parent domains while the registry says ``not_found``."""
+    record: Optional[Record] = None
+    for candidate in _rdap_candidates(domain):
+        records = run_rdap([candidate], timeout=timeout, transport=transport, sleep=_no_sleep)
+        record = records[0] if records else None
+        if record is None or record.get('found') or record.get('error') != 'not_found':
+            break
+    if record is None:
+        return None, 'no_result'
+    if record.get('found'):
+        return record, None
+    return record, record.get('error') or 'not_found'
+
+
+def audit_target(target: str, timeout: int = 15, transports: Optional[Transports] = None) -> Record:
+    """Run ``tech``, ``dns`` and ``rdap`` for one target and merge them into one record.
+
+    Never raises: an invalid or blocked target (checked before any request) and every failing
+    engine end up in ``errors``, keyed ``target`` / ``tech`` / ``dns`` / ``rdap``. ``status`` is
+    ``ok`` (no errors), ``partial`` (some engines failed) or ``error``.
+    """
+    transports = transports or {}
+    errors: Dict[str, str] = {}
+    record: Record = {'target': target, 'url': None, 'domain': None, 'status': 'error',
+                      'tech': None, 'dns': None, 'rdap': None, 'errors': errors}
+    try:
+        url, domain = normalize_audit_target(target)
+    except ValueError as exc:
+        errors['target'] = f'invalid_target: {exc}'
+        return record
+    record.update(url=url, domain=domain)
+    reason = blocked_url_reason(url)
+    if reason:
+        errors['target'] = f'blocked_target: {reason}'
+        return record
+    log.info('audit: %s (url=%s, domain=%s)', target, url, domain)
+    engines = (
+        ('tech', lambda: _audit_tech(url, timeout, transports.get('tech'))),
+        ('dns', lambda: _audit_dns(domain, timeout, transports.get('dns'))),
+        ('rdap', lambda: _audit_rdap(domain, timeout, transports.get('rdap'))),
+    )
+    for name, run in engines:
+        try:
+            section, error = run()
+        except Exception as exc:  # one broken engine must never abort the batch
+            log.warning('audit %s: %s engine failed: %s', target, name, exc)
+            section, error = None, f'{type(exc).__name__}: {exc}'
+        record[name] = section
+        if error:
+            errors[name] = error
+    failed = sum(1 for name in AUDIT_ENGINES if name in errors)
+    record['status'] = 'ok' if not failed else 'error' if failed == len(AUDIT_ENGINES) else 'partial'
+    return record
+
+
+def run_audit(targets: Sequence[str], timeout: int = 15, concurrency: int = 4,
+              transports: Optional[Transports] = None) -> List[Record]:
+    """Audit every target (``concurrency`` at a time); one record per target, in input order."""
+    items = list(targets)
+    if not items:
+        return []
+    workers = max(1, min(int(concurrency or 1), MAX_AUDIT_CONCURRENCY, len(items)))
+
+    def work(target: str) -> Record:
+        return audit_target(target, timeout=timeout, transports=transports)
+
+    if workers == 1:
+        return [work(target) for target in items]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='web-intel-audit') as pool:
+        return list(pool.map(work, items))
+
+
+# --------------------------------------------------------------------------- dispatch
+
+
+def _dispatch(args: argparse.Namespace, transports: Transports) -> List[Record]:
+    if args.command == 'audit':
+        return run_audit(args.targets, timeout=args.timeout, concurrency=args.concurrency,
+                         transports=transports)
+    transport = transports.get(args.command)
     if args.command == 'tech':
         return run_tech(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
     if args.command == 'rdap':
@@ -296,6 +442,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', metavar='COMMAND')
     sub.required = True
 
+    audit = sub.add_parser('audit', parents=[common],
+                           help='one-shot audit: tech stack + DNS/email + RDAP per domain or URL',
+                           description='Run the tech, dns and rdap engines for every target and merge the '
+                                       'results into one record per target (target, url, domain, status, '
+                                       'tech, dns, rdap, errors). A bare domain is fetched as '
+                                       'https://<domain>; explicit http(s) URLs are kept as given.')
+    audit.add_argument('targets', nargs='*', metavar='TARGET', help='domains or http(s) URLs')
+    audit.add_argument('--concurrency', type=_positive_int, default=4, metavar='N',
+                       help='targets audited in parallel (default: 4, max 16)')
+
     tech = sub.add_parser('tech', parents=[common], help='detect technology stack & security headers',
                           description='Detect the technology stack, security headers, social links and '
                                       'contact emails of websites.')
@@ -336,7 +492,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transports] = None) -> int:
     """Entry point of the ``web-intel`` console script; returns the process exit code.
 
-    ``transports`` maps a subcommand name to a fake network transport (used by the tests).
+    ``transports`` maps a subcommand name to a fake network transport (used by the tests);
+    ``audit`` uses the ``tech``, ``dns`` and ``rdap`` entries.
     A command without any target (positional or ``--targets-file``) exits with code 2, like
     other usage errors.
     """
@@ -348,9 +505,8 @@ def main(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transport
     except CliError as exc:
         sys.stderr.write(f'web-intel {args.command}: error: {exc}\n')
         raise SystemExit(EXIT_USAGE) from None
-    transport = (transports or {}).get(args.command)
     try:
-        records = _dispatch(args, transport)
+        records = _dispatch(args, transports or {})
     except (CliError, ValueError) as exc:
         sys.stderr.write(f'web-intel {args.command}: error: {exc}\n')
         return EXIT_USAGE

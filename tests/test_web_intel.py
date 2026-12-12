@@ -781,15 +781,202 @@ class DnsCliTests(OfflineTestCase):
             cli.resolve_targets([], None)
         self.assertEqual(cli.resolve_targets(['a', ' b ', 'a', '']), ['a', 'b'])
 
-    def test_version_is_0_2_0(self):
-        self.assertEqual(__version__, '0.2.0')
+    def test_version_is_0_3_0(self):
+        self.assertEqual(__version__, '0.3.0')
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             cli.main(['--version'])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(out.getvalue().strip(), 'web-intel 0.2.0')
+        self.assertEqual(out.getvalue().strip(), 'web-intel 0.3.0')
         pyproject = (SRC_DIR.parent / 'pyproject.toml').read_text(encoding='utf-8')
-        self.assertIn('version = "0.2.0"', pyproject)
+        self.assertIn('version = "0.3.0"', pyproject)
+
+
+# --------------------------------------------------------------------------- audit
+
+
+def audit_transports(tech=None, dns=None, rdap=None):
+    return {'tech': tech or tech_transport(), 'dns': dns or doh_transport(), 'rdap': rdap or rdap_transport()}
+
+
+def status_transport(status):
+    def transport(url, timeout, follow_redirects):
+        return status, url, list(TECH_HEADERS), '<html><head><title>Gone</title></head></html>'
+    return transport
+
+
+class AuditTests(OfflineTestCase):
+    def test_normalize_audit_target(self):
+        cases = {
+            'Example.COM': ('https://example.com', 'example.com'),
+            'example.com:8443/path?q=1': ('https://example.com', 'example.com'),
+            'http://www.example.com:8080/about?x=1': ('http://www.example.com:8080/about?x=1', 'www.example.com'),
+            'https://Sub.Example.com/': ('https://Sub.Example.com/', 'sub.example.com'),
+            '8.8.8.8': ('https://8.8.8.8', '8.8.8.8'),
+            '2001:4860:4860::8888': ('https://[2001:4860:4860::8888]', '2001:4860:4860::8888'),
+        }
+        for target, expected in cases.items():
+            with self.subTest(target=target):
+                self.assertEqual(cli.normalize_audit_target(target), expected)
+        for bad in ('', '   ', 'ftp://example.com', 'not a domain!!', 'http://'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cli.normalize_audit_target(bad)
+
+    def test_domain_target_runs_every_engine(self):
+        tech_calls, dns_calls, rdap_calls = [], [], []
+        transports = audit_transports(tech_transport(tech_calls), doh_transport(calls=dns_calls),
+                                      rdap_transport(rdap_calls))
+        code, out, _ = run_cli(['audit', 'example.com'], transports)
+        self.assertEqual(code, 0)
+        [record] = json.loads(out)
+        self.assertEqual(list(record), ['target', 'url', 'domain', 'status', 'tech', 'dns', 'rdap', 'errors'])
+        self.assertEqual((record['target'], record['url'], record['domain']),
+                         ('example.com', 'https://example.com', 'example.com'))
+        self.assertEqual(record['status'], 'ok')
+        self.assertEqual(record['errors'], {})
+        self.assertEqual(record['tech']['status'], 'ok')
+        self.assertEqual(record['tech']['title'], 'Example Shop')
+        self.assertEqual(record['dns']['emailProvider'], 'Google Workspace')
+        self.assertTrue(record['dns']['hasSpf'] and record['dns']['hasDmarc'])
+        self.assertEqual(record['rdap']['registrar'], 'RESERVED-Internet Assigned Numbers Authority')
+        self.assertEqual(record['rdap']['events']['expiration'], '2027-08-13T04:00:00Z')
+        self.assertTrue(tech_calls and tech_calls[0].startswith('https://example.com'))
+        self.assertTrue(dns_calls and all('example.com' in url for url in dns_calls))
+        self.assertEqual(len(rdap_calls), 1)
+        self.assertTrue(rdap_calls[0].endswith('/domain/example.com'))
+
+    def test_url_target_keeps_url_and_rdap_falls_back_to_parent_domain(self):
+        tech_calls, rdap_calls = [], []
+        transports = audit_transports(tech_transport(tech_calls), rdap=rdap_transport(rdap_calls))
+        code, out, _ = run_cli(['audit', 'http://www.example.com/about'], transports)
+        self.assertEqual(code, 0)
+        [record] = json.loads(out)
+        self.assertEqual(record['url'], 'http://www.example.com/about')
+        self.assertEqual(record['domain'], 'www.example.com')
+        self.assertEqual(tech_calls[0], 'http://www.example.com/about')
+        self.assertEqual(record['dns']['domain'], 'www.example.com')
+        self.assertEqual(record['dns']['cname'], ['example.com'])
+        self.assertEqual(record['rdap']['query'], 'example.com')
+        self.assertTrue(record['rdap']['found'])
+        self.assertEqual([url.rsplit('/', 1)[-1] for url in rdap_calls], ['www.example.com', 'example.com'])
+        self.assertEqual(record['status'], 'ok')
+        self.assertEqual(record['errors'], {})
+
+    def test_partial_engine_failures_do_not_abort_the_batch(self):
+        transports = audit_transports(tech=status_transport(404))
+        with mock.patch.object(cli, 'run_rdap', side_effect=RuntimeError('rdap backend exploded')):
+            code, out, _ = run_cli(['audit', 'example.com', 'contoso.com', '--format', 'jsonl'], transports)
+        self.assertEqual(code, 0)
+        records = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([r['domain'] for r in records], ['example.com', 'contoso.com'])
+        for record in records:
+            self.assertEqual(record['status'], 'partial')
+            self.assertEqual(set(record['errors']), {'tech', 'rdap'})
+            self.assertTrue(record['errors']['tech'].startswith('http_error'))
+            self.assertEqual(record['errors']['rdap'], 'RuntimeError: rdap backend exploded')
+            self.assertEqual(record['tech']['httpStatus'], 404)
+            self.assertIsNone(record['rdap'])
+            self.assertTrue(record['dns']['found'])
+        self.assertEqual(records[1]['dns']['emailProvider'], 'Microsoft 365')
+
+    def test_dns_outage_and_ip_targets_are_reported_per_engine(self):
+        calls = []
+        code, out, _ = run_cli(['audit', 'example.com', '8.8.8.8'],
+                               audit_transports(dns=failing_doh_transport(calls)))
+        self.assertEqual(code, 0)
+        domain, ip = json.loads(out)
+        self.assertEqual(domain['status'], 'partial')
+        self.assertEqual(set(domain['errors']), {'dns'})
+        self.assertTrue(domain['errors']['dns'].startswith('doh_failed'))
+        self.assertTrue(domain['rdap']['found'])
+        self.assertTrue(calls)
+        self.assertEqual((ip['url'], ip['domain']), ('https://8.8.8.8', '8.8.8.8'))
+        self.assertTrue(ip['errors']['dns'].startswith('blocked_domain'))
+        self.assertNotIn('rdap', ip['errors'])
+        self.assertEqual(ip['rdap']['cidr'], '8.8.8.0/24')
+
+    def test_blocked_and_invalid_targets_never_hit_the_network(self):
+        transports = {name: blocked_transport() for name in cli.AUDIT_ENGINES}
+        targets = PRIVATE_URLS + ['printer.local', 'ftp://example.com', 'not a domain!!']
+        code, out, _ = run_cli(['audit'] + targets, transports)
+        self.assertEqual(code, 0)
+        records = json.loads(out)
+        self.assertEqual([r['target'] for r in records], targets)
+        kinds = {}
+        for record in records:
+            self.assertEqual(record['status'], 'error')
+            self.assertEqual(set(record['errors']), {'target'})
+            self.assertEqual([record[name] for name in cli.AUDIT_ENGINES], [None, None, None])
+            kinds[record['target']] = record['errors']['target'].split(':', 1)[0]
+        self.assertEqual({kinds[t] for t in PRIVATE_URLS + ['printer.local']}, {'blocked_target'})
+        self.assertEqual(kinds['ftp://example.com'], 'invalid_target')
+        self.assertEqual(kinds['not a domain!!'], 'invalid_target')
+        for transport in transports.values():
+            transport.assert_not_called()
+
+    def test_csv_flattens_nested_sections(self):
+        code, out, _ = run_cli(['audit', 'example.com', 'not a domain!!', '--format', 'csv'], audit_transports())
+        self.assertEqual(code, 0)
+        rows = list(csv.DictReader(io.StringIO(out)))
+        self.assertEqual(len(rows), 2)
+        ok, bad = rows
+        self.assertEqual(list(ok)[:4], ['target', 'url', 'domain', 'status'])
+        self.assertEqual(ok['status'], 'ok')
+        self.assertEqual(ok['tech.title'], 'Example Shop')
+        self.assertIsInstance(json.loads(ok['tech.technologies']), list)
+        self.assertEqual(ok['dns.emailProvider'], 'Google Workspace')
+        self.assertEqual(ok['dns.hasSpf'], 'true')
+        self.assertEqual(json.loads(ok['dns.mx'])[0]['host'], 'aspmx.l.google.com')
+        self.assertEqual(ok['rdap.events.registration'], '1995-08-14T04:00:00Z')
+        self.assertEqual(ok['rdap.nameservers'], 'A.IANA-SERVERS.NET; B.IANA-SERVERS.NET')
+        self.assertEqual(ok['errors'], '')
+        self.assertEqual((bad['status'], bad['url'], bad['tech']), ('error', '', ''))
+        self.assertTrue(bad['errors.target'].startswith('invalid_target'))
+
+    def test_json_file_and_jsonl_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'targets.txt')
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('# leads\ncontoso.com\n\nexample.com\nproton-user.com\n')
+            out_path = os.path.join(tmp, 'out', 'audit.json')
+            argv = ['audit', 'proton-user.com', '--targets-file', path, '--concurrency', '2']
+            code, out, err = run_cli(argv + ['--out', out_path], audit_transports())
+            self.assertEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertIn('Wrote 3 record(s)', err)
+            with open(out_path, encoding='utf-8') as handle:
+                as_json = json.load(handle)
+            code, out, _ = run_cli(argv + ['--format', 'jsonl'], audit_transports())
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        as_jsonl = [json.loads(line) for line in lines]
+        for line, record in zip(lines, as_jsonl):
+            self.assertEqual(line, json.dumps(record, ensure_ascii=False, separators=(',', ':')))
+        for records in (as_json, as_jsonl):
+            self.assertEqual([r['domain'] for r in records], ['proton-user.com', 'contoso.com', 'example.com'])
+            self.assertEqual([r['dns']['emailProvider'] for r in records],
+                             ['Proton Mail', 'Microsoft 365', 'Google Workspace'])
+            self.assertTrue(all(isinstance(r['tech'], dict) and isinstance(r['errors'], dict) for r in records))
+
+    def test_help_and_usage_errors(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            cli.main(['audit', '--help'])
+        self.assertEqual(ctx.exception.code, 0)
+        for option in ('--targets-file', '--timeout', '--concurrency', '--format', '--out', '--verbose'):
+            self.assertIn(option, out.getvalue())
+        for argv in (['audit'], ['audit', 'example.com', '--format', 'xml'],
+                     ['audit', 'example.com', '--concurrency', '0']):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as ctx:
+                run_cli(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_module_entry_point_audit_help(self):
+        env = dict(os.environ, PYTHONPATH=str(SRC_DIR))
+        proc = subprocess.run([sys.executable, '-m', 'web_intel', 'audit', '--help'], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, env=env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('usage: web-intel audit', proc.stdout)
 
 
 if __name__ == '__main__':

@@ -5,6 +5,7 @@ Python standard library (Python 3.9+):
 
 | Command   | What it does |
 |-----------|--------------|
+| `audit`   | One-shot audit: `tech` + `dns` + `rdap` merged into one record per domain or URL |
 | `tech`    | Technology stack, security-header audit, TLS info, social links and contact emails of a website |
 | `rdap`    | RDAP/WHOIS registration data for domains, IPv4/IPv6 addresses, CIDR blocks and ASNs |
 | `dns`     | DNS records over DNS-over-HTTPS (A, AAAA, MX, TXT, NS, CNAME) with SPF, DMARC and email-provider detection |
@@ -54,6 +55,24 @@ plus these common options:
 | `--out PATH` | stdout | Write the output to a file |
 | `--targets-file PATH` | - | Read more targets, one per line (`-` reads stdin) |
 | `-v`, `--verbose` | off | Log progress to stderr |
+
+### audit
+
+One record per target that combines `tech`, `dns` and `rdap`. A bare domain is fetched as
+`https://<domain>`; an explicit `http://` or `https://` URL is fetched as given. DNS and RDAP
+use the host (port and path removed); when RDAP has no entry for a subdomain
+(`www.example.com`), the parent domain is tried.
+
+```bash
+web-intel audit example.com https://www.python.org/about/ --concurrency 4
+web-intel audit --targets-file leads.txt --format csv --out audit.csv
+```
+
+Each record has `target`, `url`, `domain`, `status` (`ok`, `partial` or `error`), the `tech`,
+`dns` and `rdap` results and an `errors` object keyed by engine (`tech`, `dns`, `rdap`, or
+`target` for invalid / blocked targets, which are never fetched). A failing engine never
+stops the other engines or the batch. With `--format csv` the sections become dotted columns
+(`tech.securityGrade`, `dns.emailProvider`, `rdap.events.expiration`, ...).
 
 ### tech
 
@@ -163,7 +182,7 @@ Exit codes: `0` success, `1` the output file could not be written, `2` invalid a
 ## Development
 
 The test suite is fully offline (fake transports, no network access) and runs in GitHub
-Actions on Python 3.9, 3.11 and 3.12:
+Actions on Python 3.9 (Ubuntu 24.04), 3.11, 3.12 and 3.13:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v

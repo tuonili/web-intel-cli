@@ -10,20 +10,32 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ubuntu-latest resolves to Ubuntu 26.04, where actions/setup-python has no Python 3.9
+    # build, so 3.9 stays pinned to Ubuntu 24.04.
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.11", "3.12"]
+        include:
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.11"
+            os: ubuntu-latest
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.13"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Unit tests (offline)
-        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+        run: PYTHONPATH=src python -m unittest discover -s tests -v
       - name: Install and smoke-test the console script
         run: |
-          python3 -m pip install --upgrade pip
-          pip install --no-deps .
+          python -m pip install --upgrade pip
+          python -m pip install --no-deps .
           web-intel --version
+          web-intel audit --help
