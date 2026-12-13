@@ -1,4 +1,6 @@
-"""Command-line interface: ``web-intel audit|discover|tech|rdap|dns|sitemap|rss``.
+"""Command-line interface: ``web-intel audit|discover|tech|rdap|dns|sitemap|rss|mcp``.
+
+``mcp`` runs a zero-dependency Model Context Protocol stdio server exposing the engines as tools.
 
 ``audit`` runs the ``tech``, ``dns`` and ``rdap`` engines for every target and merges them
 into one record per target; ``discover`` checks robots.txt AI-crawler rules, llms.txt,
@@ -510,6 +512,17 @@ def build_parser() -> argparse.ArgumentParser:
     rss.add_argument('targets', nargs='*', metavar='URL')
     rss.add_argument('--max-items', type=_positive_int, default=50, metavar='N',
                      help='maximum items per feed (default: 50)')
+
+    mcp_parser = sub.add_parser(
+        'mcp', help='run a zero-dependency MCP (Model Context Protocol) stdio server',
+        description='Run a Model Context Protocol server over stdio (JSON-RPC 2.0, newline-delimited '
+                    'or Content-Length framed) for Claude Desktop, Cursor, Windsurf, Cline and other '
+                    'MCP clients. Exposes the tools web_intel_audit, web_intel_discover, web_intel_tech, '
+                    'web_intel_rdap, web_intel_dns, web_intel_sitemap and web_intel_rss plus the '
+                    'b2b-intel://catalog resource. Client config: '
+                    '{"command": "web-intel", "args": ["mcp"]}.')
+    mcp_parser.add_argument('-v', '--verbose', action='store_true',
+                            help='log protocol activity to stderr (stdout carries only JSON-RPC)')
     return parser
 
 
@@ -524,6 +537,10 @@ def main(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transport
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format='%(levelname)s %(name)s: %(message)s')
+    if args.command == 'mcp':
+        from .mcp.server import run_mcp_server
+
+        return run_mcp_server(verbose=args.verbose, transports=transports)
     try:
         args.targets = resolve_targets(args.targets, args.targets_file)
     except CliError as exc:

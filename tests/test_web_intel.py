@@ -781,15 +781,15 @@ class DnsCliTests(OfflineTestCase):
             cli.resolve_targets([], None)
         self.assertEqual(cli.resolve_targets(['a', ' b ', 'a', '']), ['a', 'b'])
 
-    def test_version_is_0_4_0(self):
-        self.assertEqual(__version__, '0.4.0')
+    def test_version_is_0_5_0(self):
+        self.assertEqual(__version__, '0.5.0')
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             cli.main(['--version'])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(out.getvalue().strip(), 'web-intel 0.4.0')
+        self.assertEqual(out.getvalue().strip(), 'web-intel 0.5.0')
         pyproject = (SRC_DIR.parent / 'pyproject.toml').read_text(encoding='utf-8')
-        self.assertIn('version = "0.4.0"', pyproject)
+        self.assertIn('version = "0.5.0"', pyproject)
 
 
 # --------------------------------------------------------------------------- audit

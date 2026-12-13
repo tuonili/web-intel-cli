@@ -12,6 +12,7 @@ Python standard library (Python 3.9+):
 | `dns`     | DNS records over DNS-over-HTTPS (A, AAAA, MX, TXT, NS, CNAME) with SPF, DMARC and email-provider detection |
 | `sitemap` | URLs from `robots.txt` and XML sitemaps (sitemap indexes, gzip) |
 | `rss`     | Items from RSS, Atom and JSON Feed, with feed auto-discovery from HTML pages |
+| `mcp`     | Zero-dependency MCP (Model Context Protocol) stdio server exposing all of the above as tools for AI assistants |
 
 All fetches go through a shared SSRF guard: loopback, private (RFC 1918 / ULA), link-local
 (including cloud metadata `169.254.169.254`), CGNAT, multicast and reserved addresses, legacy
@@ -176,6 +177,55 @@ web-intel dns --targets-file domains.txt --format jsonl --out dns.jsonl
 cut -d, -f1 leads.csv | web-intel rdap --targets-file - --format csv
 web-intel tech https://example.com --targets-file more-sites.txt
 web-intel discover --targets-file domains.txt --format jsonl --out discover.jsonl
+```
+
+## MCP Server (Claude Desktop / Cursor / Cline)
+
+`web-intel mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io/) server over
+`stdio`, written in pure Python standard library like the rest of the CLI (zero third-party
+dependencies, no `mcp` SDK needed). AI assistants such as Claude Desktop, Cursor, Windsurf,
+Cline and Hermes can then call the `web-intel` engines directly.
+
+Add it to your client's MCP config (`claude_desktop_config.json`, `.cursor/mcp.json`, Cline's
+`cline_mcp_settings.json`, ...):
+
+```json
+{
+  "mcpServers": {
+    "web-intel": {
+      "command": "web-intel",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Without installing, point `command` at `python3` with `"args": ["-m", "web_intel", "mcp"]` and
+`"env": {"PYTHONPATH": "/path/to/web-intel-cli/src"}`.
+
+| Tool | Arguments | Same as |
+|------|-----------|---------|
+| `web_intel_audit` | `targets`, `timeout`, `concurrency` | `web-intel audit` |
+| `web_intel_discover` | `targets`, `timeout`, `concurrency` | `web-intel discover` |
+| `web_intel_tech` | `targets`, `timeout` | `web-intel tech` |
+| `web_intel_rdap` | `targets`, `timeout` | `web-intel rdap` |
+| `web_intel_dns` | `targets`, `timeout`, `concurrency` | `web-intel dns` |
+| `web_intel_sitemap` | `targets`, `max_results`, `max_depth`, `timeout` | `web-intel sitemap` |
+| `web_intel_rss` | `targets`, `max_items`, `timeout` | `web-intel rss` |
+
+`targets` is a required, non-empty array of strings; the other arguments are optional
+integers with the CLI defaults. Each call returns the JSON records as text content; invalid
+arguments or an unknown tool give `isError: true` instead of crashing the server. The
+resource `b2b-intel://catalog` (`text/markdown`) lists the tools and the B2B Public
+Intelligence Data Packs (<https://tuonili.github.io/b2b-intel/>,
+<https://tuonili.github.io/b2b-intel/llms.txt>).
+
+Protocol details: JSON-RPC 2.0, protocol version `2024-11-05`; input may be newline-delimited
+JSON or `Content-Length:` framed messages, responses are newline-delimited JSON. stdout
+carries only protocol messages; `web-intel mcp -v` logs to stderr. Quick check:
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | web-intel mcp
 ```
 
 ## Output

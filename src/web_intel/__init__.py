@@ -1,5 +1,5 @@
-"""web-intel-cli: zero-dependency website intelligence toolkit (one-shot audits, tech stack, RDAP, DNS, sitemaps, feeds)."""
+"""web-intel-cli: zero-dependency website intelligence toolkit (one-shot audits, tech stack, RDAP, DNS, sitemaps, feeds, MCP server)."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = ['__version__']

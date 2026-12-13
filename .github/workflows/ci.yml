@@ -40,3 +40,4 @@ jobs:
           web-intel --version
           web-intel audit --help
           web-intel discover --help
+          web-intel mcp --help

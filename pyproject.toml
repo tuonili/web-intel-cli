@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-intel-cli"
-version = "0.4.0"
-description = "Zero-dependency CLI for website intelligence: one-shot audits, AI readiness (robots.txt AI crawlers, llms.txt, security.txt), tech stack, RDAP/WHOIS, DNS (DoH) with SPF/DMARC/MX enrichment, sitemaps and RSS feeds."
+version = "0.5.0"
+description = "Zero-dependency CLI for website intelligence: one-shot audits, AI readiness (robots.txt AI crawlers, llms.txt, security.txt), tech stack, RDAP/WHOIS, DNS (DoH) with SPF/DMARC/MX enrichment, sitemaps and RSS feeds, plus a stdio MCP server for AI assistants."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "tuonili" }]
-keywords = ["osint", "rdap", "whois", "sitemap", "rss", "technology-detection", "dns", "doh", "spf", "dmarc", "audit", "llms-txt", "robots-txt", "security-txt", "ai-readiness", "cli"]
+keywords = ["osint", "rdap", "whois", "sitemap", "rss", "technology-detection", "dns", "doh", "spf", "dmarc", "audit", "llms-txt", "robots-txt", "security-txt", "ai-readiness", "mcp", "mcp-server", "model-context-protocol", "cli"]
 dependencies = []
 classifiers = [
     "Environment :: Console",
