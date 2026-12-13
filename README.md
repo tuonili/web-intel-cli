@@ -6,6 +6,7 @@ Python standard library (Python 3.9+):
 | Command   | What it does |
 |-----------|--------------|
 | `audit`   | One-shot audit: `tech` + `dns` + `rdap` merged into one record per domain or URL |
+| `discover` | AI readiness & well-known files: AI-crawler rules in `robots.txt`, `llms.txt` / `llms-full.txt`, `security.txt` (RFC 9116), `ads.txt`, `humans.txt` |
 | `tech`    | Technology stack, security-header audit, TLS info, social links and contact emails of a website |
 | `rdap`    | RDAP/WHOIS registration data for domains, IPv4/IPv6 addresses, CIDR blocks and ASNs |
 | `dns`     | DNS records over DNS-over-HTTPS (A, AAAA, MX, TXT, NS, CNAME) with SPF, DMARC and email-provider detection |
@@ -16,7 +17,9 @@ All fetches go through a shared SSRF guard: loopback, private (RFC 1918 / ULA), 
 (including cloud metadata `169.254.169.254`), CGNAT, multicast and reserved addresses, legacy
 numeric IPv4 spellings and local hostnames (`localhost`, `*.local`, `*.internal`, ...) are
 refused, including when a redirect points at them. `dns` applies the same rules to its
-targets and also rejects IP literals before any DoH request is made.
+targets and also rejects IP literals before any DoH request is made. `discover` checks every
+target origin before any request and follows redirects itself, re-checking each hop, so a
+redirect to a private or metadata address is never requested.
 
 More B2B data tools: <https://tuonili.github.io/b2b-intel/>
 
@@ -74,6 +77,50 @@ Each record has `target`, `url`, `domain`, `status` (`ok`, `partial` or `error`)
 stops the other engines or the batch. With `--format csv` the sections become dotted columns
 (`tech.securityGrade`, `dns.emailProvider`, `rdap.events.expiration`, ...).
 
+### discover
+
+AI readiness and well-known site files. Each target is reduced to its origin (a bare domain
+becomes `https://<domain>`; for a URL only `scheme://host[:port]` is kept) and these files are
+fetched from it:
+
+| Path | Record key | Fields |
+|------|------------|--------|
+| `/robots.txt` | `robots` | `found`, `httpStatus`, `sitemaps` (de-duplicated `Sitemap:` URLs), `aiCrawlers` |
+| `/llms.txt`, `/llms-full.txt` | `llms`, `llmsFull` | `found`, `httpStatus`, `bytes`, `title` (first `# ` heading), `summary` (first `> ` blockquote), `sections` (`## ` headings), `linkCount`, `truncated` |
+| `/.well-known/security.txt`, then `/security.txt` | `securityTxt` | `found`, `url`, `httpStatus`, `contact`, `expires`, `expired`, `encryption`, `policy`, `canonical`, `acknowledgments`, `preferredLanguages`, `hiring` |
+| `/ads.txt`, `/humans.txt` | `adsTxt`, `humansTxt` | `found`, `httpStatus`, `lineCount` (non-empty, non-`#` lines) |
+
+`aiCrawlers` evaluates the `User-agent` groups for `GPTBot`, `ChatGPT-User`, `OAI-SearchBot`,
+`ClaudeBot`, `anthropic-ai`, `Google-Extended`, `PerplexityBot`, `CCBot`, `Bytespider` and
+`Applebot-Extended`. A crawler's own group wins over `User-agent: *`, and the longest matching
+`Allow` / `Disallow` rule for `/` decides (`Allow` wins ties):
+
+- `bots`: `blocked`, `allowed` (named in its own group and not blocked) or `unspecified` per crawler
+- `blocked` / `allowed`: the crawlers in each state
+- `wildcardDisallowAll`: `User-agent: *` has `Disallow: /` without an overriding `Allow: /`
+- `policy`: `block_all` (every listed crawler blocked), `partial_block` (some), `allow` (none
+  blocked, at least one explicitly allowed) or `unspecified` (no AI-specific rules or no `robots.txt`)
+
+Every record has `target`, `origin`, `status`, `aiReadiness` (`hasLlmsTxt`, `hasLlmsFullTxt`,
+`hasRobotsTxt`, `hasSitemapDirective`, `hasSecurityTxt`, `aiCrawlerPolicy`), the six sections,
+`errors` and `checkedAt` (UTC, ISO-8601). HTTP 404/410, and HTML pages served with a 2xx status
+for a missing file, are `found: false`; `/security.txt` is only tried when
+`/.well-known/security.txt` is not found. `expired` is only present when `Expires` is a valid
+ISO-8601 date. Bodies are capped at 256 KiB (`truncated` marks an llms file that hit the cap).
+Transport errors and blocked redirects are reported in `errors` keyed by section (`robots`,
+`llms`, `securityTxt`, ...) without stopping the other probes; invalid or blocked targets are
+reported as `errors.target` and never fetched. `status` is `error` only for those targets or
+when no file could be fetched at all.
+
+```bash
+web-intel discover example.com https://www.python.org/about/ --concurrency 4
+web-intel discover --targets-file domains.txt --format csv --out ai-readiness.csv
+web-intel discover example.com --format jsonl | jq -c '{origin, ai: .aiReadiness}'
+```
+
+With `--format csv` the sections become dotted columns (`aiReadiness.aiCrawlerPolicy`,
+`robots.aiCrawlers.blocked`, `robots.aiCrawlers.bots.GPTBot`, `securityTxt.contact`, ...).
+
 ### tech
 
 ```bash
@@ -128,6 +175,7 @@ ignored, and targets given both ways are de-duplicated (order preserved).
 web-intel dns --targets-file domains.txt --format jsonl --out dns.jsonl
 cut -d, -f1 leads.csv | web-intel rdap --targets-file - --format csv
 web-intel tech https://example.com --targets-file more-sites.txt
+web-intel discover --targets-file domains.txt --format jsonl --out discover.jsonl
 ```
 
 ## Output

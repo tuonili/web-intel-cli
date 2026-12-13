@@ -1,7 +1,8 @@
-"""Command-line interface: ``web-intel audit|tech|rdap|dns|sitemap|rss``.
+"""Command-line interface: ``web-intel audit|discover|tech|rdap|dns|sitemap|rss``.
 
 ``audit`` runs the ``tech``, ``dns`` and ``rdap`` engines for every target and merges them
-into one record per target. Every other subcommand maps its arguments onto the input dict of one engine, runs it and writes
+into one record per target; ``discover`` checks robots.txt AI-crawler rules, llms.txt,
+security.txt, ads.txt and humans.txt of every target. Every other subcommand maps its arguments onto the input dict of one engine, runs it and writes
 the resulting records as JSON (default), JSON Lines or flattened CSV to stdout or ``--out``.
 Targets come from positional arguments and/or ``--targets-file`` (one per line, ``-`` reads
 stdin). Per-target failures are reported as error records, not as a non-zero exit code.
@@ -124,6 +125,14 @@ def run_rss(targets: Sequence[str], max_items: int = 50, timeout: int = 15,
         'requestTimeoutSecs': timeout,
     }
     return run_scrape(raw, transport=transport, sleep=sleep)
+
+
+def run_discover(targets: Sequence[str], timeout: int = 15, concurrency: int = 4,
+                 transport: Optional[Callable[..., Any]] = None, now: Any = None) -> List[Record]:
+    """AI readiness: robots.txt AI crawlers, llms.txt, llms-full.txt, security.txt, ads.txt, humans.txt."""
+    from .discover.main import run_discover as discover
+
+    return discover(targets, transport=transport, timeout=float(timeout), concurrency=concurrency, now=now)
 
 
 # --------------------------------------------------------------------------- audit
@@ -274,6 +283,8 @@ def _dispatch(args: argparse.Namespace, transports: Transports) -> List[Record]:
         return run_rdap(args.targets, timeout=args.timeout, transport=transport)
     if args.command == 'dns':
         return run_dns(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
+    if args.command == 'discover':
+        return run_discover(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
     if args.command == 'sitemap':
         return run_sitemap(args.targets, max_results=args.max_results, max_depth=args.max_depth,
                            timeout=args.timeout, transport=transport)
@@ -451,6 +462,19 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument('targets', nargs='*', metavar='TARGET', help='domains or http(s) URLs')
     audit.add_argument('--concurrency', type=_positive_int, default=4, metavar='N',
                        help='targets audited in parallel (default: 4, max 16)')
+
+    discover = sub.add_parser('discover', parents=[common],
+                              help='AI readiness: robots.txt AI crawlers, llms.txt, security.txt, ads.txt, '
+                                   'humans.txt',
+                              description='Probe the origin of every target for robots.txt (Sitemap: '
+                                          'directives and the rules for AI crawlers such as GPTBot, '
+                                          'ClaudeBot and CCBot), llms.txt, llms-full.txt, security.txt '
+                                          '(RFC 9116), ads.txt and humans.txt. A bare domain is probed '
+                                          'as https://<domain>; for URLs only scheme://host[:port] is '
+                                          'used.')
+    discover.add_argument('targets', nargs='*', metavar='TARGET', help='domains or http(s) URLs')
+    discover.add_argument('--concurrency', type=_positive_int, default=4, metavar='N',
+                          help='targets probed in parallel (default: 4, max 16)')
 
     tech = sub.add_parser('tech', parents=[common], help='detect technology stack & security headers',
                           description='Detect the technology stack, security headers, social links and '

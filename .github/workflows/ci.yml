@@ -39,3 +39,4 @@ jobs:
           python -m pip install --no-deps .
           web-intel --version
           web-intel audit --help
+          web-intel discover --help
