@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.github.tuonili/web-intel-cli",
+  "title": "web-intel-cli",
+  "description": "Zero-dependency website intelligence: tech stack, DNS/SPF/DMARC, RDAP/WHOIS, AI readiness",
+  "version": "0.6.0",
+  "websiteUrl": "https://tuonili.github.io/b2b-intel/",
+  "repository": {
+    "url": "https://github.com/tuonili/web-intel-cli",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "web-intel-cli",
+      "version": "0.6.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": []
+    }
+  ]
+}

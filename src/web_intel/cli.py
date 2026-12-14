@@ -2,8 +2,8 @@
 
 ``mcp`` runs a zero-dependency Model Context Protocol stdio server exposing the engines as tools.
 
-``audit`` runs the ``tech``, ``dns`` and ``rdap`` engines for every target and merges them
-into one record per target; ``discover`` checks robots.txt AI-crawler rules, llms.txt,
+``audit`` runs the ``tech``, ``dns`` and ``rdap`` engines (plus ``discover`` with ``--discover``)
+for every target and merges them into one record per target; ``discover`` checks robots.txt AI-crawler rules, llms.txt,
 security.txt, ads.txt and humans.txt of every target. Every other subcommand maps its arguments onto the input dict of one engine, runs it and writes
 the resulting records as JSON (default), JSON Lines or flattened CSV to stdout or ``--out``.
 Targets come from positional arguments and/or ``--targets-file`` (one per line, ``-`` reads
@@ -140,6 +140,7 @@ def run_discover(targets: Sequence[str], timeout: int = 15, concurrency: int = 4
 # --------------------------------------------------------------------------- audit
 
 AUDIT_ENGINES = ('tech', 'dns', 'rdap')
+PROFILE_ENGINES = AUDIT_ENGINES + ('discover',)
 MAX_AUDIT_CONCURRENCY = 16
 EngineResult = Tuple[Optional[Record], Optional[str]]
 
@@ -213,17 +214,40 @@ def _audit_rdap(domain: str, timeout: int, transport: Optional[Callable[..., Any
     return record, record.get('error') or 'not_found'
 
 
-def audit_target(target: str, timeout: int = 15, transports: Optional[Transports] = None) -> Record:
-    """Run ``tech``, ``dns`` and ``rdap`` for one target and merge them into one record.
+def _audit_discover(url: str, timeout: int, transport: Optional[Callable[..., Any]]) -> EngineResult:
+    """AI readiness of the target origin; a ``status: error`` record (nothing reachable) is a failure."""
+    records = run_discover([url], timeout=timeout, concurrency=1, transport=transport)
+    if not records:
+        return None, 'no_result'
+    record = records[0]
+    if record.get('status') == 'error':
+        details = record.get('errors')
+        message = ''
+        if isinstance(details, Mapping):
+            message = '; '.join(f'{key}: {value}' for key, value in details.items())
+        return record, message or 'error'
+    return record, None
+
+
+def audit_target(target: str, timeout: int = 15, transports: Optional[Transports] = None,
+                 include_discover: bool = False) -> Record:
+    """Run ``tech``, ``dns`` and ``rdap`` (and ``discover``) for one target and merge them into one record.
 
     Never raises: an invalid or blocked target (checked before any request) and every failing
-    engine end up in ``errors``, keyed ``target`` / ``tech`` / ``dns`` / ``rdap``. ``status`` is
-    ``ok`` (no errors), ``partial`` (some engines failed) or ``error``.
+    engine end up in ``errors``, keyed ``target`` / ``tech`` / ``dns`` / ``rdap`` (/ ``discover``).
+    ``status`` is ``ok`` (no errors), ``partial`` (some engines failed) or ``error``.
+
+    With ``include_discover=False`` (the default) the record keys are exactly ``target``, ``url``,
+    ``domain``, ``status``, ``tech``, ``dns``, ``rdap`` and ``errors``. ``include_discover=True``
+    adds a ``discover`` section (robots.txt AI crawlers, llms.txt, security.txt, ...) before
+    ``errors`` and computes ``status`` across all four engines.
     """
     transports = transports or {}
+    names = PROFILE_ENGINES if include_discover else AUDIT_ENGINES
     errors: Dict[str, str] = {}
-    record: Record = {'target': target, 'url': None, 'domain': None, 'status': 'error',
-                      'tech': None, 'dns': None, 'rdap': None, 'errors': errors}
+    record: Record = {'target': target, 'url': None, 'domain': None, 'status': 'error'}
+    record.update({name: None for name in names})
+    record['errors'] = errors
     try:
         url, domain = normalize_audit_target(target)
     except ValueError as exc:
@@ -234,36 +258,40 @@ def audit_target(target: str, timeout: int = 15, transports: Optional[Transports
     if reason:
         errors['target'] = f'blocked_target: {reason}'
         return record
-    log.info('audit: %s (url=%s, domain=%s)', target, url, domain)
-    engines = (
-        ('tech', lambda: _audit_tech(url, timeout, transports.get('tech'))),
-        ('dns', lambda: _audit_dns(domain, timeout, transports.get('dns'))),
-        ('rdap', lambda: _audit_rdap(domain, timeout, transports.get('rdap'))),
-    )
-    for name, run in engines:
+    log.info('audit: %s (url=%s, domain=%s, discover=%s)', target, url, domain, include_discover)
+    runners: Dict[str, Callable[[], EngineResult]] = {
+        'tech': lambda: _audit_tech(url, timeout, transports.get('tech')),
+        'dns': lambda: _audit_dns(domain, timeout, transports.get('dns')),
+        'rdap': lambda: _audit_rdap(domain, timeout, transports.get('rdap')),
+        'discover': lambda: _audit_discover(url, timeout, transports.get('discover')),
+    }
+    for name in names:
         try:
-            section, error = run()
+            section, error = runners[name]()
         except Exception as exc:  # one broken engine must never abort the batch
             log.warning('audit %s: %s engine failed: %s', target, name, exc)
             section, error = None, f'{type(exc).__name__}: {exc}'
         record[name] = section
         if error:
             errors[name] = error
-    failed = sum(1 for name in AUDIT_ENGINES if name in errors)
-    record['status'] = 'ok' if not failed else 'error' if failed == len(AUDIT_ENGINES) else 'partial'
+    failed = sum(1 for name in names if name in errors)
+    record['status'] = 'ok' if not failed else 'error' if failed == len(names) else 'partial'
     return record
 
 
 def run_audit(targets: Sequence[str], timeout: int = 15, concurrency: int = 4,
-              transports: Optional[Transports] = None) -> List[Record]:
-    """Audit every target (``concurrency`` at a time); one record per target, in input order."""
+              transports: Optional[Transports] = None, include_discover: bool = False) -> List[Record]:
+    """Audit every target (``concurrency`` at a time); one record per target, in input order.
+
+    ``include_discover=True`` adds the ``discover`` section (see :func:`audit_target`).
+    """
     items = list(targets)
     if not items:
         return []
     workers = max(1, min(int(concurrency or 1), MAX_AUDIT_CONCURRENCY, len(items)))
 
     def work(target: str) -> Record:
-        return audit_target(target, timeout=timeout, transports=transports)
+        return audit_target(target, timeout=timeout, transports=transports, include_discover=include_discover)
 
     if workers == 1:
         return [work(target) for target in items]
@@ -277,7 +305,7 @@ def run_audit(targets: Sequence[str], timeout: int = 15, concurrency: int = 4,
 def _dispatch(args: argparse.Namespace, transports: Transports) -> List[Record]:
     if args.command == 'audit':
         return run_audit(args.targets, timeout=args.timeout, concurrency=args.concurrency,
-                         transports=transports)
+                         transports=transports, include_discover=args.discover)
     transport = transports.get(args.command)
     if args.command == 'tech':
         return run_tech(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
@@ -456,14 +484,21 @@ def build_parser() -> argparse.ArgumentParser:
     sub.required = True
 
     audit = sub.add_parser('audit', parents=[common],
-                           help='one-shot audit: tech stack + DNS/email + RDAP per domain or URL',
+                           help='one-shot audit: tech stack + DNS/email + RDAP (+ AI readiness) per '
+                                'domain or URL',
                            description='Run the tech, dns and rdap engines for every target and merge the '
                                        'results into one record per target (target, url, domain, status, '
-                                       'tech, dns, rdap, errors). A bare domain is fetched as '
+                                       'tech, dns, rdap, errors). With --discover the discover engine '
+                                       '(robots.txt AI crawlers, llms.txt, security.txt, ...) is added as '
+                                       'a "discover" section. A bare domain is fetched as '
                                        'https://<domain>; explicit http(s) URLs are kept as given.')
     audit.add_argument('targets', nargs='*', metavar='TARGET', help='domains or http(s) URLs')
     audit.add_argument('--concurrency', type=_positive_int, default=4, metavar='N',
                        help='targets audited in parallel (default: 4, max 16)')
+    audit.add_argument('--discover', action='store_true',
+                       help='also run the discover engine (robots.txt AI crawlers, llms.txt, '
+                            'security.txt, ads.txt, humans.txt) into a "discover" section: a unified '
+                            'B2B + AI-readiness profile')
 
     discover = sub.add_parser('discover', parents=[common],
                               help='AI readiness: robots.txt AI crawlers, llms.txt, security.txt, ads.txt, '
@@ -518,8 +553,9 @@ def build_parser() -> argparse.ArgumentParser:
         description='Run a Model Context Protocol server over stdio (JSON-RPC 2.0, newline-delimited '
                     'or Content-Length framed) for Claude Desktop, Cursor, Windsurf, Cline and other '
                     'MCP clients. Exposes the tools web_intel_audit, web_intel_discover, web_intel_tech, '
-                    'web_intel_rdap, web_intel_dns, web_intel_sitemap and web_intel_rss plus the '
-                    'b2b-intel://catalog resource. Client config: '
+                    'web_intel_rdap, web_intel_dns, web_intel_sitemap, web_intel_rss and '
+                    'web_intel_profile, the b2b-intel://catalog resource and the prompts '
+                    'company_due_diligence, ai_readiness_audit and email_security_audit. Client config: '
                     '{"command": "web-intel", "args": ["mcp"]}.')
     mcp_parser.add_argument('-v', '--verbose', action='store_true',
                             help='log protocol activity to stderr (stdout carries only JSON-RPC)')
@@ -530,7 +566,7 @@ def main(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transport
     """Entry point of the ``web-intel`` console script; returns the process exit code.
 
     ``transports`` maps a subcommand name to a fake network transport (used by the tests);
-    ``audit`` uses the ``tech``, ``dns`` and ``rdap`` entries.
+    ``audit`` uses the ``tech``, ``dns`` and ``rdap`` entries (plus ``discover`` with ``--discover``).
     A command without any target (positional or ``--targets-file``) exits with code 2, like
     other usage errors.
     """

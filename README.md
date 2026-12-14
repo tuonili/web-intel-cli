@@ -5,14 +5,14 @@ Python standard library (Python 3.9+):
 
 | Command   | What it does |
 |-----------|--------------|
-| `audit`   | One-shot audit: `tech` + `dns` + `rdap` merged into one record per domain or URL |
+| `audit`   | One-shot audit: `tech` + `dns` + `rdap` merged into one record per domain or URL; `--discover` adds AI readiness for a unified B2B + AI-readiness profile |
 | `discover` | AI readiness & well-known files: AI-crawler rules in `robots.txt`, `llms.txt` / `llms-full.txt`, `security.txt` (RFC 9116), `ads.txt`, `humans.txt` |
 | `tech`    | Technology stack, security-header audit, TLS info, social links and contact emails of a website |
 | `rdap`    | RDAP/WHOIS registration data for domains, IPv4/IPv6 addresses, CIDR blocks and ASNs |
 | `dns`     | DNS records over DNS-over-HTTPS (A, AAAA, MX, TXT, NS, CNAME) with SPF, DMARC and email-provider detection |
 | `sitemap` | URLs from `robots.txt` and XML sitemaps (sitemap indexes, gzip) |
 | `rss`     | Items from RSS, Atom and JSON Feed, with feed auto-discovery from HTML pages |
-| `mcp`     | Zero-dependency MCP (Model Context Protocol) stdio server exposing all of the above as tools for AI assistants |
+| `mcp`     | Zero-dependency MCP (Model Context Protocol) stdio server exposing all of the above as tools (plus `web_intel_profile`) and workflow prompts for AI assistants |
 
 All fetches go through a shared SSRF guard: loopback, private (RFC 1918 / ULA), link-local
 (including cloud metadata `169.254.169.254`), CGNAT, multicast and reserved addresses, legacy
@@ -33,6 +33,14 @@ If you want ready-to-use daily datasets or the full self-hosted multi-source pip
   Includes `b2b-intel` daily pipeline + 8 pure-Python scraper engines (ATS Career Jobs across Greenhouse/Lever/Ashby/Workable, SEC EDGAR, SAM.gov, UK/EU Gov Tenders, Chrome Web Store, Currency Rates, Parallel Bulk Downloader) + offline unit test suite.
 
 ## Install
+
+Zero-clone, straight from GitHub (no checkout needed):
+
+```bash
+uvx --from git+https://github.com/tuonili/web-intel-cli.git web-intel mcp      # run the MCP server
+uvx --from git+https://github.com/tuonili/web-intel-cli.git web-intel audit example.com --discover
+pipx install git+https://github.com/tuonili/web-intel-cli.git                  # installs `web-intel`
+```
 
 From a checkout of this repository:
 
@@ -77,6 +85,22 @@ Each record has `target`, `url`, `domain`, `status` (`ok`, `partial` or `error`)
 `target` for invalid / blocked targets, which are never fetched). A failing engine never
 stops the other engines or the batch. With `--format csv` the sections become dotted columns
 (`tech.securityGrade`, `dns.emailProvider`, `rdap.events.expiration`, ...).
+
+#### audit --discover (unified B2B + AI-readiness profile)
+
+`--discover` also runs the [`discover`](#discover) engine for every target and adds its record
+as a `discover` section (between `rdap` and `errors`): AI-crawler rules in `robots.txt`,
+`llms.txt` / `llms-full.txt`, `security.txt`, `ads.txt`, `humans.txt` and the `aiReadiness`
+summary. `status` is then computed across all four engines; a `discover` record with
+`status: error` (nothing reachable) or a failing engine is reported in `errors.discover`.
+Without `--discover` the record schema is exactly the one above.
+
+```bash
+web-intel audit example.com --discover
+web-intel audit --targets-file leads.txt --discover --format csv --out profile.csv
+```
+
+The MCP tool `web_intel_profile` is the same as `web-intel audit --discover`.
 
 ### discover
 
@@ -200,8 +224,24 @@ Add it to your client's MCP config (`claude_desktop_config.json`, `.cursor/mcp.j
 }
 ```
 
+Zero-clone with [uv](https://docs.astral.sh/uv/) (nothing to install or check out):
+
+```json
+{
+  "mcpServers": {
+    "web-intel": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/tuonili/web-intel-cli.git", "web-intel", "mcp"]
+    }
+  }
+}
+```
+
 Without installing, point `command` at `python3` with `"args": ["-m", "web_intel", "mcp"]` and
 `"env": {"PYTHONPATH": "/path/to/web-intel-cli/src"}`.
+
+[`server.json`](server.json) (MCP Registry manifest for `io.github.tuonili/web-intel-cli`) and
+[`glama.json`](glama.json) describe the server for MCP registries and directories.
 
 | Tool | Arguments | Same as |
 |------|-----------|---------|
@@ -212,6 +252,7 @@ Without installing, point `command` at `python3` with `"args": ["-m", "web_intel
 | `web_intel_dns` | `targets`, `timeout`, `concurrency` | `web-intel dns` |
 | `web_intel_sitemap` | `targets`, `max_results`, `max_depth`, `timeout` | `web-intel sitemap` |
 | `web_intel_rss` | `targets`, `max_items`, `timeout` | `web-intel rss` |
+| `web_intel_profile` | `targets`, `timeout`, `concurrency` | `web-intel audit --discover` |
 
 `targets` is a required, non-empty array of strings; the other arguments are optional
 integers with the CLI defaults. Each call returns the JSON records as text content; invalid
@@ -219,6 +260,21 @@ arguments or an unknown tool give `isError: true` instead of crashing the server
 resource `b2b-intel://catalog` (`text/markdown`) lists the tools and the B2B Public
 Intelligence Data Packs (<https://tuonili.github.io/b2b-intel/>,
 <https://tuonili.github.io/b2b-intel/llms.txt>).
+
+`web_intel_profile` gives an AI agent the tech stack, security headers, DNS / SPF / DMARC,
+RDAP and AI readiness (`robots.txt`, `llms.txt`, `security.txt`) of a company in one tool call.
+
+The server also offers MCP prompts (`prompts/list`, `prompts/get`): deterministic workflow
+templates that tell the AI client which tools to call and what to report:
+
+| Prompt | Required argument | Workflow |
+|--------|-------------------|----------|
+| `company_due_diligence` | `target` (domain or URL) | `web_intel_profile` + the `b2b-intel://catalog` resource |
+| `ai_readiness_audit` | `target` (domain or URL) | `web_intel_discover` + `web_intel_sitemap` |
+| `email_security_audit` | `domain` (domain name) | `web_intel_dns` + `web_intel_rdap` |
+
+A missing or unknown prompt name, or a missing / non-string / empty required argument, is a
+JSON-RPC `-32602` (invalid params) error.
 
 Protocol details: JSON-RPC 2.0, protocol version `2024-11-05`; input may be newline-delimited
 JSON or `Content-Length:` framed messages, responses are newline-delimited JSON. stdout
@@ -284,6 +340,7 @@ Actions on Python 3.9 (Ubuntu 24.04), 3.11, 3.12 and 3.13:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 -m json.tool server.json >/dev/null && python3 -m json.tool glama.json >/dev/null
 ```
 
 ## License

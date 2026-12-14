@@ -12,6 +12,10 @@ Tool failures (unknown tool, invalid arguments, an engine raising) are reported 
 ``-32700`` (parse error), ``-32600`` (invalid request), ``-32601`` (method not found),
 ``-32602`` (invalid params) and ``-32603`` (internal error). The server loop never crashes on
 bad input.
+
+Besides the tools the server offers the ``b2b-intel://catalog`` resource and three
+deterministic workflow prompts (``prompts/list`` / ``prompts/get``): ``company_due_diligence``,
+``ai_readiness_audit`` and ``email_security_audit``.
 """
 from __future__ import annotations
 
@@ -190,6 +194,11 @@ def _run_audit(a: Dict[str, Any], t: Transports) -> List[Record]:
     return cli.run_audit(a['targets'], timeout=a['timeout'], concurrency=a['concurrency'], transports=t)
 
 
+def _run_profile(a: Dict[str, Any], t: Transports) -> List[Record]:
+    return cli.run_audit(a['targets'], timeout=a['timeout'], concurrency=a['concurrency'], transports=t,
+                         include_discover=True)
+
+
 def _run_discover(a: Dict[str, Any], t: Transports) -> List[Record]:
     return cli.run_discover(a['targets'], timeout=a['timeout'], concurrency=a['concurrency'],
                             transport=t.get('discover'))
@@ -263,6 +272,15 @@ TOOLS: Tuple[Tool, ...] = (
          {'max_items': (50, 1000, 'Maximum items per feed (default 50, max 1000).'),
           'timeout': _timeout()},
          _run_rss),
+    Tool('web_intel_profile', 'audit --discover',
+         'Unified one-shot B2B + AI-readiness profile: everything web_intel_audit returns (technology '
+         'stack and security headers, DNS with SPF / DMARC / email-provider detection, RDAP/WHOIS '
+         'registration data) plus the web_intel_discover AI-readiness checks (robots.txt AI-crawler rules, '
+         'llms.txt / llms-full.txt, security.txt, ads.txt, humans.txt) in a "discover" section, merged '
+         'into one record per target with status ok / partial / error across all four engines.',
+         'Domains or http(s) URLs, e.g. ["example.com"]. A bare domain is fetched as https://<domain>.',
+         {'timeout': _timeout(), 'concurrency': _concurrency(4, cli.MAX_AUDIT_CONCURRENCY, 'Targets')},
+         _run_profile),
 )
 TOOLS_BY_NAME: Dict[str, Tool] = {tool.name: tool for tool in TOOLS}
 
@@ -309,6 +327,132 @@ RESOURCES: Tuple[Record, ...] = (
 )
 
 
+# --------------------------------------------------------------------------- prompts
+
+
+def _targets_json(value: str) -> str:
+    return json.dumps({'targets': [value]}, ensure_ascii=False)
+
+
+def _company_due_diligence(args: Mapping[str, str]) -> str:
+    target = args['target']
+    return (
+        f'Run a B2B company due-diligence profile of {target}.\n\n'
+        f'1. Call the `web_intel_profile` tool with {_targets_json(target)}. In one call it returns the '
+        'technology stack and security headers, DNS records with SPF / DMARC / email provider, RDAP/WHOIS '
+        'registration data and AI readiness (robots.txt AI-crawler rules, llms.txt, security.txt).\n'
+        f'2. Read the `{CATALOG_URI}` resource to see which other web-intel tools and B2B Public '
+        'Intelligence data packs can enrich this profile.\n'
+        '3. Report, citing fields from the tool output: company web presence and technology stack; '
+        'security headers; email security posture (SPF, DMARC, mail provider); domain registration '
+        '(registrar, registration and expiration dates, DNSSEC); AI readiness and security.txt; red flags '
+        'and recommended follow-ups. If the record status is "partial" or "error", say which sections '
+        'failed (see its "errors" object) instead of guessing.'
+    )
+
+
+def _ai_readiness_audit(args: Mapping[str, str]) -> str:
+    target = args['target']
+    return (
+        f'Audit the AI readiness of {target}.\n\n'
+        f'1. Call the `web_intel_discover` tool with {_targets_json(target)} to check robots.txt rules for '
+        'AI crawlers (GPTBot, ClaudeBot, CCBot, ...) and its Sitemap: directives, llms.txt / llms-full.txt, '
+        'security.txt (RFC 9116), ads.txt and humans.txt.\n'
+        f'2. Call the `web_intel_sitemap` tool with {_targets_json(target)} to verify that the sitemaps are '
+        'discoverable and fresh (lastmod dates).\n'
+        '3. Report: which AI crawlers are allowed or blocked and the overall crawler policy; whether '
+        'llms.txt and llms-full.txt exist and are useful; sitemap coverage and freshness; security.txt '
+        'validity and expiry; and a prioritized list of concrete fixes.'
+    )
+
+
+def _email_security_audit(args: Mapping[str, str]) -> str:
+    domain = args['domain']
+    return (
+        f'Audit the email security of the domain {domain}.\n\n'
+        f'1. Call the `web_intel_dns` tool with {_targets_json(domain)} to get MX, SPF, DMARC (_dmarc TXT) '
+        'and the detected email provider.\n'
+        f'2. Call the `web_intel_rdap` tool with {_targets_json(domain)} to get the registrar, domain '
+        'status, expiration date and DNSSEC.\n'
+        '3. Report: SPF presence and strictness (-all / ~all / ?all), DMARC policy (none / quarantine / '
+        'reject) and reporting, MX and mail provider, DNSSEC, expiry or hijacking risk, and a prioritized '
+        'list of fixes against spoofing and phishing.'
+    )
+
+
+class Prompt:
+    """One MCP prompt: required string arguments rendered into one deterministic user message."""
+
+    def __init__(self, name: str, description: str, arguments: Sequence[Tuple[str, str]],
+                 render: Callable[[Mapping[str, str]], str]):
+        self.name = name
+        self.description = description
+        self.arguments = tuple(arguments)
+        self._render = render
+
+    def schema(self) -> Record:
+        return {
+            'name': self.name,
+            'description': self.description,
+            'arguments': [{'name': key, 'description': help_text, 'required': True}
+                          for key, help_text in self.arguments],
+        }
+
+    def parse_arguments(self, arguments: Any) -> Dict[str, str]:
+        """Validate ``prompts/get`` arguments; raises ``RpcError(INVALID_PARAMS)``."""
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, Mapping):
+            raise RpcError(INVALID_PARAMS, 'Invalid params',
+                           f"'arguments' must be an object, got {_json_type(arguments)}")
+        allowed = [key for key, _help in self.arguments]
+        unknown = sorted(str(key) for key in arguments if key not in allowed)
+        if unknown:
+            raise RpcError(INVALID_PARAMS, 'Invalid params',
+                           f"unknown argument(s) for prompt {self.name!r}: {', '.join(unknown)} "
+                           f"(allowed: {', '.join(allowed)})")
+        values: Dict[str, str] = {}
+        for key in allowed:
+            value = arguments.get(key)
+            if value is None:
+                raise RpcError(INVALID_PARAMS, 'Invalid params',
+                               f"prompt {self.name!r} requires the argument {key!r}")
+            if not isinstance(value, str):
+                raise RpcError(INVALID_PARAMS, 'Invalid params',
+                               f"argument {key!r} must be a string, got {_json_type(value)}")
+            text = value.strip()
+            if not text:
+                raise RpcError(INVALID_PARAMS, 'Invalid params', f"argument {key!r} must not be empty")
+            values[key] = text
+        return values
+
+    def get(self, arguments: Any) -> Record:
+        values = self.parse_arguments(arguments)
+        return {
+            'description': self.description,
+            'messages': [{'role': 'user', 'content': {'type': 'text', 'text': self._render(values)}}],
+        }
+
+
+_TARGET_ARG = ('target', 'Domain or http(s) URL, e.g. "example.com".')
+
+PROMPTS: Tuple[Prompt, ...] = (
+    Prompt('company_due_diligence',
+           'B2B company due diligence of a domain or URL: unified web_intel_profile (tech stack, security '
+           'headers, DNS/SPF/DMARC, RDAP, AI readiness) plus the b2b-intel://catalog resource.',
+           (_TARGET_ARG,), _company_due_diligence),
+    Prompt('ai_readiness_audit',
+           'AI-readiness audit of a domain or URL: robots.txt AI-crawler rules, llms.txt, security.txt '
+           '(web_intel_discover) and sitemap coverage (web_intel_sitemap).',
+           (_TARGET_ARG,), _ai_readiness_audit),
+    Prompt('email_security_audit',
+           'Email security audit of a domain: MX, SPF, DMARC and email provider (web_intel_dns) plus '
+           'registration, expiry and DNSSEC (web_intel_rdap).',
+           (('domain', 'Domain name, e.g. "example.com".'),), _email_security_audit),
+)
+PROMPTS_BY_NAME: Dict[str, Prompt] = {prompt.name: prompt for prompt in PROMPTS}
+
+
 # --------------------------------------------------------------------------- JSON-RPC
 
 
@@ -328,7 +472,7 @@ class McpServer:
 
     ``transports`` maps a CLI subcommand name (``tech``, ``dns``, ``rdap``, ``discover``,
     ``sitemap``, ``rss``) to a fake network transport, exactly like ``cli.main``; the audit
-    tool uses the ``tech``, ``dns`` and ``rdap`` entries.
+    tool uses the ``tech``, ``dns`` and ``rdap`` entries, the profile tool also ``discover``.
     """
 
     def __init__(self, transports: Optional[Transports] = None):
@@ -344,6 +488,8 @@ class McpServer:
             'resources/list': self._resources_list,
             'resources/templates/list': self._resource_templates_list,
             'resources/read': self._resources_read,
+            'prompts/list': self._prompts_list,
+            'prompts/get': self._prompts_get,
         }
 
     # -- entry points
@@ -419,11 +565,13 @@ class McpServer:
                      params.get('protocolVersion'))
         return {
             'protocolVersion': PROTOCOL_VERSION,
-            'capabilities': {'tools': {}, 'resources': {}},
+            'capabilities': {'tools': {}, 'resources': {}, 'prompts': {}},
             'serverInfo': {'name': SERVER_NAME, 'version': __version__},
             'instructions': 'web-intel tools for public website intelligence. Every tool takes "targets" '
                             '(array of domains/URLs) and returns JSON records; per-target failures are '
-                            'error records, not tool errors. See resource ' + CATALOG_URI + '.',
+                            'error records, not tool errors. web_intel_profile combines audit and '
+                            'discover in one call. See resource ' + CATALOG_URI + ' and the prompts '
+                            + ', '.join(PROMPTS_BY_NAME) + '.',
         }
 
     def _notification_initialized(self, _params: Dict[str, Any]) -> Record:
@@ -477,6 +625,21 @@ class McpServer:
         if uri != CATALOG_URI:
             raise RpcError(RESOURCE_NOT_FOUND, 'Resource not found', {'uri': uri})
         return {'contents': [{'uri': CATALOG_URI, 'mimeType': CATALOG_MIME_TYPE, 'text': catalog_markdown()}]}
+
+    # -- prompts
+
+    def _prompts_list(self, _params: Dict[str, Any]) -> Record:
+        return {'prompts': [prompt.schema() for prompt in PROMPTS]}
+
+    def _prompts_get(self, params: Dict[str, Any]) -> Record:
+        name = params.get('name')
+        if not isinstance(name, str) or not name:
+            raise RpcError(INVALID_PARAMS, 'Invalid params', "'name' must be a non-empty string")
+        prompt = PROMPTS_BY_NAME.get(name)
+        if prompt is None:
+            raise RpcError(INVALID_PARAMS, 'Invalid params',
+                           {'message': f'unknown prompt: {name!r}', 'available': list(PROMPTS_BY_NAME)})
+        return prompt.get(params.get('arguments'))
 
 
 # --------------------------------------------------------------------------- stdio framing

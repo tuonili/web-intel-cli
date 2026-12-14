@@ -34,6 +34,13 @@ EXPECTED_ARGUMENTS = {
     'web_intel_dns': {'targets', 'timeout', 'concurrency'},
     'web_intel_sitemap': {'targets', 'max_results', 'max_depth', 'timeout'},
     'web_intel_rss': {'targets', 'max_items', 'timeout'},
+    'web_intel_profile': {'targets', 'timeout', 'concurrency'},
+}
+
+EXPECTED_PROMPTS = {
+    'company_due_diligence': 'target',
+    'ai_readiness_audit': 'target',
+    'email_security_audit': 'domain',
 }
 
 
@@ -143,7 +150,7 @@ class LifecycleTests(McpTestCase):
                                             'clientInfo': {'name': 'test-client', 'version': '1.0'}})
         self.assertEqual(result['protocolVersion'], PROTOCOL_VERSION)
         self.assertEqual(PROTOCOL_VERSION, '2024-11-05')
-        self.assertEqual(result['capabilities'], {'tools': {}, 'resources': {}})
+        self.assertEqual(result['capabilities'], {'tools': {}, 'resources': {}, 'prompts': {}})
         self.assertEqual(result['serverInfo'], {'name': 'web-intel-mcp', 'version': __version__})
         self.assertEqual(SERVER_NAME, 'web-intel-mcp')
 
@@ -151,7 +158,7 @@ class LifecycleTests(McpTestCase):
         self.assertEqual(self.result('initialize')['protocolVersion'], PROTOCOL_VERSION)
 
     def test_version_bumped(self):
-        self.assertEqual(__version__, '0.5.0')
+        self.assertEqual(__version__, '0.6.0')
 
     def test_initialized_notification_has_no_response(self):
         self.assertFalse(self.server.initialized)
@@ -177,7 +184,7 @@ class LifecycleTests(McpTestCase):
 
 
 class ToolsListTests(McpTestCase):
-    def test_lists_seven_tools_with_schemas(self):
+    def test_lists_eight_tools_with_schemas(self):
         tools = self.result('tools/list')['tools']
         self.assertEqual([tool['name'] for tool in tools], list(EXPECTED_ARGUMENTS))
         for tool in tools:
@@ -200,7 +207,7 @@ class ToolsListTests(McpTestCase):
 
     def test_registry_matches_list(self):
         self.assertEqual(set(TOOLS_BY_NAME), set(EXPECTED_ARGUMENTS))
-        self.assertEqual(len(TOOLS), 7)
+        self.assertEqual(len(TOOLS), 8)
 
 
 # --------------------------------------------------------------------------- tools/call
@@ -248,6 +255,25 @@ class ToolsCallTests(McpTestCase):
     def test_audit(self):
         [record] = self.records('web_intel_audit', {'targets': ['example.com']})
         self.assertIn(record['status'], ('ok', 'partial'))
+        self.assertNotIn('discover', record)
+
+    def test_profile(self):
+        [record] = self.records('web_intel_profile', {'targets': ['example.com'], 'timeout': 5, 'concurrency': 1})
+        self.assertEqual(list(record), ['target', 'url', 'domain', 'status', 'tech', 'dns', 'rdap', 'discover',
+                                        'errors'])
+        self.assertIn(record['status'], ('ok', 'partial'))
+        self.assertNotIn('discover', record['errors'])
+        self.assertEqual(record['discover']['origin'], ORIGIN)
+        self.assertEqual(record['discover']['status'], 'ok')
+        self.assertTrue(record['discover']['aiReadiness']['hasLlmsTxt'])
+        self.assertTrue(record['discover']['aiReadiness']['hasSecurityTxt'])
+        self.assertEqual(record['tech']['status'], 'ok')
+        self.assertTrue(record['rdap']['found'])
+
+    def test_profile_description_mentions_ai_readiness(self):
+        description = TOOLS_BY_NAME['web_intel_profile'].description
+        for word in ('robots.txt', 'llms.txt', 'security.txt', 'DMARC', 'RDAP'):
+            self.assertIn(word, description)
 
     def test_result_text_is_indented_json(self):
         result = self.call('web_intel_rss', {'targets': ['https://example.com/feed.xml']})
@@ -284,6 +310,8 @@ class ArgumentForwardingTests(McpTestCase):
             'web_intel_sitemap': ('run_sitemap', {'max_results': 500, 'max_depth': 3, 'timeout': 15,
                                                   'transport': transports['sitemap']}),
             'web_intel_rss': ('run_rss', {'max_items': 50, 'timeout': 15, 'transport': transports['rss']}),
+            'web_intel_profile': ('run_audit', {'timeout': 15, 'concurrency': 4, 'transports': transports,
+                                                'include_discover': True}),
         }
         for name, (function, kwargs) in expectations.items():
             with self.subTest(tool=name), mock.patch.object(cli, function, return_value=[]) as run:
@@ -291,6 +319,17 @@ class ArgumentForwardingTests(McpTestCase):
                 self.assertIs(result['isError'], False)
                 self.assertEqual(json.loads(result['content'][0]['text']), [])
                 run.assert_called_once_with(['example.com'], **kwargs)
+
+
+    def test_profile_arguments(self):
+        transports = fake_transports()
+        server = McpServer(transports)
+        with mock.patch.object(cli, 'run_audit', return_value=[{'target': 'x'}]) as run:
+            result = self.call('web_intel_profile', {'targets': ['example.com', 'contoso.com'], 'timeout': 7,
+                                                     'concurrency': 2}, server)
+        self.assertIs(result['isError'], False)
+        run.assert_called_once_with(['example.com', 'contoso.com'], timeout=7, concurrency=2,
+                                    transports=transports, include_discover=True)
 
 
 class ToolErrorTests(McpTestCase):
@@ -422,6 +461,7 @@ class ResourceTests(McpTestCase):
         for name in EXPECTED_ARGUMENTS:
             self.assertIn(name, text)
         self.assertIn(__version__, text)
+        self.assertIn('`web_intel_profile` (`web-intel audit --discover`)', text)
 
     def test_resources_read_unknown_uri(self):
         self.assertEqual(self.error('resources/read', {'uri': 'b2b-intel://nope'})['code'], -32002)
@@ -431,6 +471,85 @@ class ResourceTests(McpTestCase):
 
     def test_resource_templates_list(self):
         self.assertEqual(self.result('resources/templates/list'), {'resourceTemplates': []})
+
+
+# --------------------------------------------------------------------------- prompts
+
+
+class PromptTests(McpTestCase):
+    def test_prompts_list(self):
+        prompts = self.result('prompts/list')['prompts']
+        json.dumps(prompts)
+        self.assertEqual([prompt['name'] for prompt in prompts], list(EXPECTED_PROMPTS))
+        for prompt in prompts:
+            with self.subTest(prompt=prompt['name']):
+                self.assertTrue(prompt['description'])
+                [argument] = prompt['arguments']
+                self.assertEqual(argument['name'], EXPECTED_PROMPTS[prompt['name']])
+                self.assertIs(argument['required'], True)
+                self.assertTrue(argument['description'])
+
+    def test_prompts_get(self):
+        cases = {
+            'company_due_diligence': ('target', 'example.com', ('web_intel_profile', CATALOG_URI)),
+            'ai_readiness_audit': ('target', 'https://example.com', ('web_intel_discover', 'web_intel_sitemap')),
+            'email_security_audit': ('domain', 'example.com', ('web_intel_dns', 'web_intel_rdap')),
+        }
+        self.assertEqual(set(cases), set(EXPECTED_PROMPTS))
+        for name, (key, value, mentions) in cases.items():
+            with self.subTest(prompt=name):
+                params = {'name': name, 'arguments': {key: '  ' + value + ' '}}
+                result = self.result('prompts/get', params)
+                self.assertTrue(result['description'])
+                [message] = result['messages']
+                self.assertEqual(message['role'], 'user')
+                self.assertEqual(message['content']['type'], 'text')
+                text = message['content']['text']
+                self.assertIn(json.dumps({'targets': [value]}), text)
+                for mention in mentions:
+                    self.assertIn(mention, text)
+                self.assertEqual(self.result('prompts/get', params), result)  # deterministic
+                for tool in mentions:
+                    if tool.startswith('web_intel_'):
+                        self.assertIn(tool, TOOLS_BY_NAME)
+
+    def test_prompts_get_invalid_params(self):
+        bad = [
+            {},
+            {'name': ''},
+            {'name': 42},
+            {'name': None, 'arguments': {'target': 'example.com'}},
+            {'name': 'no_such_prompt', 'arguments': {'target': 'example.com'}},
+            {'name': 'company_due_diligence'},
+            {'name': 'company_due_diligence', 'arguments': {}},
+            {'name': 'company_due_diligence', 'arguments': {'target': None}},
+            {'name': 'company_due_diligence', 'arguments': {'target': 42}},
+            {'name': 'company_due_diligence', 'arguments': {'target': ['example.com']}},
+            {'name': 'company_due_diligence', 'arguments': {'target': ''}},
+            {'name': 'company_due_diligence', 'arguments': {'target': '   '}},
+            {'name': 'company_due_diligence', 'arguments': ['example.com']},
+            {'name': 'company_due_diligence', 'arguments': {'target': 'example.com', 'extra': 'x'}},
+            {'name': 'ai_readiness_audit', 'arguments': {'domain': 'example.com'}},
+            {'name': 'email_security_audit', 'arguments': {'target': 'example.com'}},
+            {'name': 'email_security_audit', 'arguments': {'domain': True}},
+        ]
+        for params in bad:
+            with self.subTest(params=params):
+                error = self.error('prompts/get', params)
+                self.assertEqual(error['code'], -32602)
+                self.assertEqual(error['message'], 'Invalid params')
+        self.assertEqual(self.error('prompts/get')['code'], -32602)
+        response = self.server.handle_message(rpc('prompts/get', 'company_due_diligence'))
+        self.assertEqual(response['error']['code'], -32602)
+
+    def test_prompts_never_touch_the_network(self):
+        transports = blocked_transports()
+        server = McpServer(transports)
+        for name, key in EXPECTED_PROMPTS.items():
+            response = server.handle_message(rpc('prompts/get', {'name': name, 'arguments': {key: 'example.com'}}))
+            self.assertIn('result', response)
+        for transport in transports.values():
+            transport.assert_not_called()
 
 
 # --------------------------------------------------------------------------- stdio framing
@@ -450,7 +569,7 @@ class StdioTests(McpTestCase):
     def check_session(self, responses):
         self.assertEqual([r['id'] for r in responses], [1, 2, 3, 4])
         self.assertEqual(responses[0]['result']['serverInfo']['name'], 'web-intel-mcp')
-        self.assertEqual(len(responses[1]['result']['tools']), 7)
+        self.assertEqual(len(responses[1]['result']['tools']), 8)
         call = responses[2]['result']
         self.assertIs(call['isError'], False)
         self.assertEqual(len(json.loads(call['content'][0]['text'])), 2)
@@ -582,7 +701,7 @@ class CliTests(McpTestCase):
         responses = [json.loads(line) for line in proc.stdout.decode('utf-8').splitlines()]
         self.assertEqual([r.get('id') for r in responses], [1, 2, 3, 4, 5, None, 6])
         self.assertEqual(responses[0]['result']['protocolVersion'], '2024-11-05')
-        self.assertEqual(len(responses[1]['result']['tools']), 7)
+        self.assertEqual(len(responses[1]['result']['tools']), 8)
         self.assertIn('https://tuonili.github.io/b2b-intel/', responses[2]['result']['contents'][0]['text'])
         self.assertIs(responses[3]['result']['isError'], True)
         self.assertEqual(responses[4]['error']['code'], -32601)

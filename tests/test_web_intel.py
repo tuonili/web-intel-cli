@@ -781,15 +781,15 @@ class DnsCliTests(OfflineTestCase):
             cli.resolve_targets([], None)
         self.assertEqual(cli.resolve_targets(['a', ' b ', 'a', '']), ['a', 'b'])
 
-    def test_version_is_0_5_0(self):
-        self.assertEqual(__version__, '0.5.0')
+    def test_version_is_0_6_0(self):
+        self.assertEqual(__version__, '0.6.0')
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             cli.main(['--version'])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(out.getvalue().strip(), 'web-intel 0.5.0')
+        self.assertEqual(out.getvalue().strip(), 'web-intel 0.6.0')
         pyproject = (SRC_DIR.parent / 'pyproject.toml').read_text(encoding='utf-8')
-        self.assertIn('version = "0.5.0"', pyproject)
+        self.assertIn('version = "0.6.0"', pyproject)
 
 
 # --------------------------------------------------------------------------- audit
@@ -963,7 +963,8 @@ class AuditTests(OfflineTestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             cli.main(['audit', '--help'])
         self.assertEqual(ctx.exception.code, 0)
-        for option in ('--targets-file', '--timeout', '--concurrency', '--format', '--out', '--verbose'):
+        for option in ('--targets-file', '--timeout', '--concurrency', '--format', '--out', '--verbose',
+                       '--discover'):
             self.assertIn(option, out.getvalue())
         for argv in (['audit'], ['audit', 'example.com', '--format', 'xml'],
                      ['audit', 'example.com', '--concurrency', '0']):
@@ -977,6 +978,151 @@ class AuditTests(OfflineTestCase):
                               stderr=subprocess.PIPE, universal_newlines=True, env=env, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('usage: web-intel audit', proc.stdout)
+
+
+# --------------------------------------------------------------------------- audit --discover
+
+DISCOVER_ROBOTS = ROBOTS_TXT + '\nUser-agent: GPTBot\nDisallow: /\n'
+DISCOVER_LLMS = '# Example Shop\n\n> Hand-made widgets.\n\n## Docs\n- [Guide](https://example.com/guide)\n'
+DISCOVER_SECURITY = 'Contact: mailto:security@example.com\nExpires: 2027-12-31T23:59:59Z\n'
+DISCOVER_ROUTES = {
+    'https://example.com/robots.txt': DISCOVER_ROBOTS,
+    'https://example.com/llms.txt': DISCOVER_LLMS,
+    'https://example.com/.well-known/security.txt': DISCOVER_SECURITY,
+}
+TEXT_PLAIN = [('Content-Type', 'text/plain; charset=utf-8')]
+PROFILE_KEYS = ['target', 'url', 'domain', 'status', 'tech', 'dns', 'rdap', 'discover', 'errors']
+AUDIT_KEYS = ['target', 'url', 'domain', 'status', 'tech', 'dns', 'rdap', 'errors']
+
+
+def discover_transport(calls=None, error=None, routes=None):
+    """Fake ``discover`` transport: ``routes`` bodies are served as 200 text, the rest as 404."""
+    routes = DISCOVER_ROUTES if routes is None else routes
+
+    def transport(url, timeout):
+        if calls is not None:
+            calls.append(url)
+        if error is not None:
+            raise error
+        if url in routes:
+            return 200, url, list(TEXT_PLAIN), routes[url]
+        return 404, url, list(TEXT_PLAIN), 'Not Found'
+    return transport
+
+
+class AuditDiscoverTests(OfflineTestCase):
+    def transports(self, discover=None, **kwargs):
+        transports = audit_transports(**kwargs)
+        transports['discover'] = discover or discover_transport()
+        return transports
+
+    def test_default_audit_schema_is_unchanged_and_never_runs_discover(self):
+        discover = blocked_transport()
+        transports = self.transports(discover=discover)
+        code, out, _ = run_cli(['audit', 'example.com'], transports)
+        self.assertEqual(code, 0)
+        [record] = json.loads(out)
+        self.assertEqual(list(record), AUDIT_KEYS)
+        self.assertEqual(record['status'], 'ok')
+        [direct] = cli.run_audit(['example.com'], transports=self.transports(discover=discover))
+        self.assertEqual(list(direct), AUDIT_KEYS)
+        single = cli.audit_target('example.com', transports=self.transports(discover=discover))
+        self.assertEqual(list(single), AUDIT_KEYS)
+        self.assertEqual(cli.PROFILE_ENGINES, ('tech', 'dns', 'rdap', 'discover'))
+        self.assertEqual(cli.AUDIT_ENGINES, ('tech', 'dns', 'rdap'))
+        discover.assert_not_called()
+
+    def test_discover_flag_merges_ai_readiness_section(self):
+        calls = []
+        code, out, _ = run_cli(['audit', 'example.com', '--discover'], self.transports(discover_transport(calls)))
+        self.assertEqual(code, 0)
+        [record] = json.loads(out)
+        self.assertEqual(list(record), PROFILE_KEYS)
+        self.assertEqual(record['status'], 'ok')
+        self.assertEqual(record['errors'], {})
+        self.assertEqual(record['tech']['title'], 'Example Shop')
+        self.assertEqual(record['dns']['emailProvider'], 'Google Workspace')
+        self.assertTrue(record['rdap']['found'])
+        section = record['discover']
+        self.assertEqual((section['status'], section['origin']), ('ok', 'https://example.com'))
+        ai = section['aiReadiness']
+        self.assertTrue(ai['hasRobotsTxt'] and ai['hasLlmsTxt'] and ai['hasSecurityTxt'])
+        self.assertTrue(ai['hasSitemapDirective'])
+        self.assertFalse(ai['hasLlmsFullTxt'])
+        self.assertEqual(section['robots']['sitemaps'], ['https://example.com/sitemap_index.xml'])
+        self.assertIn('GPTBot', section['robots']['aiCrawlers']['blocked'])
+        self.assertEqual(section['llms']['title'], 'Example Shop')
+        self.assertEqual(section['securityTxt']['contact'], ['mailto:security@example.com'])
+        self.assertIn('https://example.com/llms.txt', calls)
+        self.assertTrue(all(url.startswith('https://example.com/') for url in calls))
+
+    def test_discover_uses_the_origin_of_url_targets_and_flattens_to_csv(self):
+        calls = []
+        code, out, _ = run_cli(['audit', 'http://www.example.com/about', '--discover'],
+                               self.transports(discover_transport(calls)))
+        self.assertEqual(code, 0)
+        [record] = json.loads(out)
+        self.assertEqual(record['discover']['origin'], 'http://www.example.com')
+        self.assertEqual(record['discover']['status'], 'ok')
+        self.assertFalse(record['discover']['aiReadiness']['hasLlmsTxt'])
+        self.assertTrue(calls and all(url.startswith('http://www.example.com/') for url in calls))
+        code, out, _ = run_cli(['audit', 'example.com', '--discover', '--format', 'csv'], self.transports())
+        self.assertEqual(code, 0)
+        [row] = list(csv.DictReader(io.StringIO(out)))
+        self.assertEqual(row['status'], 'ok')
+        self.assertEqual(row['discover.aiReadiness.hasLlmsTxt'], 'true')
+        self.assertEqual(row['discover.origin'], 'https://example.com')
+        self.assertEqual(row['dns.emailProvider'], 'Google Workspace')
+
+    def test_unreachable_discover_is_a_partial_result(self):
+        transports = self.transports(discover_transport(error=OSError('connection refused')))
+        code, out, _ = run_cli(['audit', 'example.com', 'contoso.com', '--discover', '--format', 'jsonl'],
+                               transports)
+        self.assertEqual(code, 0)
+        records = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([r['domain'] for r in records], ['example.com', 'contoso.com'])
+        # The fake RDAP registry only knows example.com, so contoso.com also reports an rdap error.
+        self.assertEqual([set(r['errors']) for r in records], [{'discover'}, {'discover', 'rdap'}])
+        for record in records:
+            self.assertEqual(record['status'], 'partial')
+            self.assertEqual(record['discover']['status'], 'error')
+            self.assertIn('robots', record['errors']['discover'])
+            self.assertIn('connection refused', record['errors']['discover'])
+            self.assertEqual(record['tech']['status'], 'ok')
+            self.assertTrue(record['dns']['found'])
+
+    def test_discover_engine_exception_and_every_engine_failing(self):
+        with mock.patch.object(cli, 'run_discover', side_effect=RuntimeError('discover exploded')):
+            [record] = cli.run_audit(['example.com'], transports=self.transports(), include_discover=True)
+        self.assertEqual(record['status'], 'partial')
+        self.assertIsNone(record['discover'])
+        self.assertEqual(record['errors'], {'discover': 'RuntimeError: discover exploded'})
+        transports = self.transports(discover=discover_transport(error=OSError('down')),
+                                     tech=status_transport(404), dns=failing_doh_transport([]))
+        with mock.patch.object(cli, 'run_rdap', side_effect=RuntimeError('rdap down')):
+            [record] = cli.run_audit(['example.com'], transports=transports, include_discover=True)
+        self.assertEqual(record['status'], 'error')
+        self.assertEqual(set(record['errors']), set(cli.PROFILE_ENGINES))
+        transports = self.transports(tech=status_transport(404), dns=failing_doh_transport([]))
+        with mock.patch.object(cli, 'run_rdap', side_effect=RuntimeError('rdap down')):
+            [record] = cli.run_audit(['example.com'], transports=transports, include_discover=True)
+        self.assertEqual(record['status'], 'partial')
+        self.assertEqual(set(record['errors']), {'tech', 'dns', 'rdap'})
+
+    def test_blocked_and_invalid_targets_with_discover_never_hit_the_network(self):
+        transports = {name: blocked_transport() for name in cli.PROFILE_ENGINES}
+        targets = PRIVATE_URLS + ['printer.local', 'not a domain!!']
+        code, out, _ = run_cli(['audit', '--discover'] + targets, transports)
+        self.assertEqual(code, 0)
+        records = json.loads(out)
+        self.assertEqual([r['target'] for r in records], targets)
+        for record in records:
+            self.assertEqual(list(record), PROFILE_KEYS)
+            self.assertEqual(record['status'], 'error')
+            self.assertEqual(set(record['errors']), {'target'})
+            self.assertEqual([record[name] for name in cli.PROFILE_ENGINES], [None, None, None, None])
+        for transport in transports.values():
+            transport.assert_not_called()
 
 
 if __name__ == '__main__':
