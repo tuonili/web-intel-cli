@@ -1,4 +1,6 @@
 # web-intel-cli
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tuonili-web-intel-cli-bdd2e99d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tuonili-web-intel-cli-bdd2e99d)
+
 
 Zero-dependency command-line toolkit for public website intelligence, written in pure
 Python standard library (Python 3.9+):
