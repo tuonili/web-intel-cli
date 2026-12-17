@@ -1,6 +1,4 @@
 # web-intel-cli
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tuonili-web-intel-cli-bdd2e99d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tuonili-web-intel-cli-bdd2e99d)
-
 
 Zero-dependency command-line toolkit for public website intelligence, written in pure
 Python standard library (Python 3.9+):
@@ -41,8 +39,15 @@ Zero-clone, straight from GitHub (no checkout needed):
 ```bash
 uvx --from git+https://github.com/tuonili/web-intel-cli.git web-intel mcp      # run the MCP server
 uvx --from git+https://github.com/tuonili/web-intel-cli.git web-intel audit example.com --discover
-pipx install git+https://github.com/tuonili/web-intel-cli.git                  # installs `web-intel`
+pipx install git+https://github.com/tuonili/web-intel-cli.git                  # installs `web-intel` and `web-intel-cli`
 ```
+
+Two console scripts are installed. `web-intel` is the CLI described below and always needs a
+subcommand. `web-intel-cli` starts the MCP stdio server when run **without arguments**
+(`web-intel-cli` = `web-intel mcp`), which is how MCP registries and launchers start a server by
+package name (`uvx --from git+https://github.com/tuonili/web-intel-cli.git web-intel-cli`); with
+arguments it behaves exactly like `web-intel` (`web-intel-cli audit example.com`,
+`web-intel-cli --version`).
 
 From a checkout of this repository:
 
@@ -226,6 +231,9 @@ Add it to your client's MCP config (`claude_desktop_config.json`, `.cursor/mcp.j
 }
 ```
 
+With the `web-intel-cli` script no `args` are needed: `"command": "web-intel-cli"` starts the
+same stdio server.
+
 Zero-clone with [uv](https://docs.astral.sh/uv/) (nothing to install or check out):
 
 ```json
@@ -286,6 +294,19 @@ carries only protocol messages; `web-intel mcp -v` logs to stderr. Quick check:
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | web-intel mcp
 ```
 
+## Docker
+
+The [`Dockerfile`](Dockerfile) (used by Glama for MCP introspection) builds a `python:3.12-slim`
+image that installs the package with `pip install --no-deps .`, runs as the non-root user `app`
+and starts the MCP stdio server via `ENTRYPOINT ["web-intel", "mcp"]`:
+
+```bash
+docker build -t web-intel-cli .
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | docker run -i --rm web-intel-cli
+```
+
+MCP client config: `"command": "docker", "args": ["run", "-i", "--rm", "web-intel-cli"]`.
+
 ## Output
 
 JSON (default) is an array of records. Example for `web-intel rdap example.com`
@@ -342,6 +363,7 @@ Actions on Python 3.9 (Ubuntu 24.04), 3.11, 3.12 and 3.13:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 scripts/mcp_smoke.py      # stdio MCP session: initialize, tools/prompts/resources list, ping, clean exit
 python3 -m json.tool server.json >/dev/null && python3 -m json.tool glama.json >/dev/null
 ```
 

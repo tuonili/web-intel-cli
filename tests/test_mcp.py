@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -158,7 +159,7 @@ class LifecycleTests(McpTestCase):
         self.assertEqual(self.result('initialize')['protocolVersion'], PROTOCOL_VERSION)
 
     def test_version_bumped(self):
-        self.assertEqual(__version__, '0.6.0')
+        self.assertEqual(__version__, '0.6.1')
 
     def test_initialized_notification_has_no_response(self):
         self.assertFalse(self.server.initialized)
@@ -707,6 +708,228 @@ class CliTests(McpTestCase):
         self.assertEqual(responses[4]['error']['code'], -32601)
         self.assertEqual(responses[5]['error']['code'], -32700)
         self.assertEqual(responses[6]['result'], {})
+
+
+# --------------------------------------------------------------------------- web-intel-cli entry point
+
+ROOT_DIR = SRC_DIR.parent
+
+
+class DefaultMcpEntrypointTests(McpTestCase):
+    """``web-intel-cli`` (``cli.main_default_mcp``): no arguments -> MCP stdio, otherwise ``main``."""
+
+    def run_default(self, argv, messages, transports=None):
+        stdin = io.StringIO(encode(messages).decode('utf-8'))
+        stdout = io.StringIO()
+        with mock.patch.object(sys, 'stdin', stdin), mock.patch.object(sys, 'stdout', stdout), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main_default_mcp(argv, transports=transports)
+        return code, [json.loads(line) for line in stdout.getvalue().splitlines()]
+
+    def test_no_arguments_start_the_mcp_server(self):
+        code, responses = self.run_default([], [
+            rpc('initialize', {'protocolVersion': PROTOCOL_VERSION, 'capabilities': {}}, 1),
+            notification('notifications/initialized'),
+            rpc('tools/list', request_id=2),
+            rpc('ping', request_id=3),
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual([r['id'] for r in responses], [1, 2, 3])
+        self.assertEqual(responses[0]['result']['serverInfo'], {'name': SERVER_NAME, 'version': __version__})
+        self.assertEqual({t['name'] for t in responses[1]['result']['tools']}, set(EXPECTED_ARGUMENTS))
+        self.assertEqual(responses[2]['result'], {})
+
+    def test_no_arguments_pass_transports_to_the_server(self):
+        code, [response] = self.run_default([], [
+            rpc('tools/call', {'name': 'web_intel_rss', 'arguments': {'targets': ['https://example.com/feed.xml']}}),
+        ], transports={'rss': rss_transport()})
+        self.assertEqual(code, 0)
+        result = response['result']
+        self.assertIs(result['isError'], False)
+        self.assertEqual([r['title'] for r in json.loads(result['content'][0]['text'])], ['First post', 'Second post'])
+
+    def test_empty_input_exits_cleanly(self):
+        self.assertEqual(self.run_default([], []), (0, []))
+
+    def test_no_arguments_call_main_with_mcp(self):
+        transports = {'rss': rss_transport()}
+        for argv in ([], ()):
+            with self.subTest(argv=argv), mock.patch.object(cli, 'main', return_value=0) as main:
+                self.assertEqual(cli.main_default_mcp(argv, transports=transports), 0)
+            main.assert_called_once_with(['mcp'], transports=transports)
+
+    def test_argv_none_reads_sys_argv(self):
+        with mock.patch.object(sys, 'argv', ['web-intel-cli']), \
+                mock.patch.object(cli, 'main', return_value=0) as main:
+            self.assertEqual(cli.main_default_mcp(), 0)
+        main.assert_called_once_with(['mcp'], transports=None)
+        with mock.patch.object(sys, 'argv', ['web-intel-cli', 'dns', 'example.com']), \
+                mock.patch.object(cli, 'main', return_value=0) as main:
+            self.assertEqual(cli.main_default_mcp(), 0)
+        main.assert_called_once_with(['dns', 'example.com'], transports=None)
+
+    def test_version_is_forwarded(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            cli.main_default_mcp(['--version'])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f'web-intel {__version__}')
+
+    def test_audit_arguments_are_forwarded(self):
+        argv = ['audit', 'example.com', '--discover', '--format', 'jsonl']
+        transports = fake_transports()
+        with mock.patch.object(cli, 'main', return_value=0) as main:
+            self.assertEqual(cli.main_default_mcp(argv, transports=transports), 0)
+        main.assert_called_once_with(argv, transports=transports)
+
+    def test_audit_runs_through_main(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main_default_mcp(['audit', 'http://127.0.0.1/'], transports=blocked_transports())
+        self.assertEqual(code, 0)
+        [record] = json.loads(out.getvalue())
+        self.assertEqual(record['target'], 'http://127.0.0.1/')
+        self.assertEqual(record['status'], 'error')
+        self.assertIn('target', record['errors'])
+        self.assertEqual([record[name] for name in ('tech', 'dns', 'rdap')], [None, None, None])
+
+    def test_audit_help_is_forwarded(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            cli.main_default_mcp(['audit', '--help'])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn('--discover', out.getvalue())
+
+    def test_web_intel_main_without_arguments_still_exits_2(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            cli.main([])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_console_scripts(self):
+        pyproject = (ROOT_DIR / 'pyproject.toml').read_text(encoding='utf-8')
+        self.assertIn('web-intel = "web_intel.cli:main"\n', pyproject)
+        self.assertIn('web-intel-cli = "web_intel.cli:main_default_mcp"\n', pyproject)
+
+    def test_subprocess_without_arguments(self):
+        code = 'import sys; from web_intel.cli import main_default_mcp; sys.exit(main_default_mcp())'
+        data = encode([rpc('ping', request_id=7)])
+        proc = subprocess.run([sys.executable, '-c', code], input=data, capture_output=True,
+                              env=CliTests.subprocess_env(self), timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode('utf-8', 'replace'))
+        self.assertEqual([json.loads(line) for line in proc.stdout.decode('utf-8').splitlines()],
+                         [{'jsonrpc': '2.0', 'id': 7, 'result': {}}])
+
+    def test_mcp_smoke_script(self):
+        proc = subprocess.run([sys.executable, str(ROOT_DIR / 'scripts' / 'mcp_smoke.py')], capture_output=True,
+                              text=True, env=CliTests.subprocess_env(self), timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('mcp_smoke: OK', proc.stdout)
+        self.assertIn('8 tools, 3 prompts, 1 resource(s)', proc.stdout)
+
+
+# --------------------------------------------------------------------------- Docker
+
+DOCKER_INSTRUCTIONS = {'ADD', 'ARG', 'CMD', 'COPY', 'ENTRYPOINT', 'ENV', 'EXPOSE', 'FROM', 'HEALTHCHECK', 'LABEL',
+                       'ONBUILD', 'RUN', 'SHELL', 'STOPSIGNAL', 'USER', 'VOLUME', 'WORKDIR'}
+SECRET_PATTERN = re.compile(r'(?i)(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|'
+                            r'credential|ghp_[A-Za-z0-9]|AKIA[0-9A-Z]{8})')
+
+
+def dockerfile_instructions(text):
+    """``[(INSTRUCTION, arguments), ...]``: comments and blank lines dropped, ``\\`` continuations joined."""
+    instructions, pending = [], ''
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        if stripped.endswith('\\'):
+            pending += stripped[:-1].strip() + ' '
+            continue
+        keyword, _, arguments = (pending + stripped).partition(' ')
+        instructions.append((keyword, arguments.strip()))
+        pending = ''
+    if pending:
+        raise ValueError(f'dangling line continuation: {pending!r}')
+    return instructions
+
+
+def dockerignore_entries():
+    text = (ROOT_DIR / '.dockerignore').read_text(encoding='utf-8')
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith('#')]
+
+
+class DockerfileTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (ROOT_DIR / 'Dockerfile').read_text(encoding='utf-8')
+        self.instructions = dockerfile_instructions(self.text)
+        self.keywords = [keyword for keyword, _ in self.instructions]
+
+    def arguments(self, keyword):
+        return [arguments for name, arguments in self.instructions if name == keyword]
+
+    def test_files_exist(self):
+        self.assertTrue((ROOT_DIR / 'Dockerfile').is_file())
+        self.assertTrue((ROOT_DIR / '.dockerignore').is_file())
+
+    def test_instructions_are_valid(self):
+        self.assertTrue(self.instructions)
+        for keyword, arguments in self.instructions:
+            with self.subTest(instruction=keyword):
+                self.assertIn(keyword, DOCKER_INSTRUCTIONS)
+                self.assertEqual(keyword, keyword.upper())
+                self.assertTrue(arguments)
+        self.assertEqual(self.instructions[0], ('FROM', 'python:3.12-slim'))
+        self.assertEqual(self.keywords.count('FROM'), 1)
+
+    def test_environment_and_workdir(self):
+        env = ' '.join(self.arguments('ENV')).split()
+        self.assertIn('PYTHONDONTWRITEBYTECODE=1', env)
+        self.assertIn('PYTHONUNBUFFERED=1', env)
+        self.assertEqual(self.arguments('WORKDIR'), ['/app'])
+
+    def test_copied_files_exist_and_are_not_ignored(self):
+        sources = []
+        for arguments in self.arguments('COPY'):
+            parts = [part for part in arguments.split() if not part.startswith('--')]
+            self.assertGreaterEqual(len(parts), 2, arguments)
+            sources.extend(parts[:-1])
+        self.assertEqual(set(sources), {'pyproject.toml', 'README.md', 'LICENSE', 'src'})
+        ignored = set(dockerignore_entries())
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertTrue((ROOT_DIR / source).exists())
+                self.assertNotIn(source, ignored)
+        self.assertTrue((ROOT_DIR / 'src' / 'web_intel' / '__init__.py').is_file())
+        self.assertNotIn('ADD', self.keywords)
+
+    def test_install_and_non_root_user(self):
+        runs = self.arguments('RUN')
+        self.assertIn('pip install --no-cache-dir --no-deps .', runs)
+        self.assertTrue(any(run.startswith('useradd ') and run.split()[-1] == 'app' and '--create-home' in run
+                            for run in runs), runs)
+        self.assertEqual(self.arguments('USER'), ['app'])
+        user_index = self.keywords.index('USER')
+        last_run = max(index for index, keyword in enumerate(self.keywords) if keyword == 'RUN')
+        self.assertGreater(user_index, last_run)
+        self.assertGreater(self.keywords.index('RUN'), max(i for i, k in enumerate(self.keywords) if k == 'COPY'))
+
+    def test_entrypoint_runs_the_mcp_server(self):
+        self.assertEqual(self.keywords[-1], 'ENTRYPOINT')
+        self.assertEqual(json.loads(self.arguments('ENTRYPOINT')[0]), ['web-intel', 'mcp'])
+        self.assertNotIn('CMD', self.keywords)
+        pyproject = (ROOT_DIR / 'pyproject.toml').read_text(encoding='utf-8')
+        self.assertIn('web-intel = "web_intel.cli:main"', pyproject)
+
+    def test_no_hardcoded_secrets(self):
+        self.assertIsNone(SECRET_PATTERN.search(self.text))
+        self.assertNotIn('ARG', self.keywords)
+
+    def test_dockerignore(self):
+        entries = dockerignore_entries()
+        for required in ('.git', 'tests', '__pycache__', '*.pyc', '.github', '.pytest_cache'):
+            with self.subTest(entry=required):
+                self.assertIn(required, entries)
+        self.assertEqual(len(entries), len(set(entries)))
 
 
 if __name__ == '__main__':

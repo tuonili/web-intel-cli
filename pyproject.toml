@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-intel-cli"
-version = "0.6.0"
+version = "0.6.1"
 description = "Zero-dependency CLI for website intelligence: one-shot audits, AI readiness (robots.txt AI crawlers, llms.txt, security.txt), tech stack, RDAP/WHOIS, DNS (DoH) with SPF/DMARC/MX enrichment, sitemaps and RSS feeds, plus a stdio MCP server for AI assistants."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -33,7 +33,7 @@ Repository = "https://github.com/tuonili/web-intel-cli"
 
 [project.scripts]
 web-intel = "web_intel.cli:main"
-web-intel-cli = "web_intel.cli:main"
+web-intel-cli = "web_intel.cli:main_default_mcp"
 
 [tool.setuptools.packages.find]
 where = ["src"]

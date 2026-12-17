@@ -3,7 +3,7 @@
   "name": "io.github.tuonili/web-intel-cli",
   "title": "web-intel-cli",
   "description": "Zero-dependency website intelligence: tech stack, DNS/SPF/DMARC, RDAP/WHOIS, AI readiness",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "websiteUrl": "https://github.com/tuonili/web-intel-cli#readme",
   "repository": {
     "url": "https://github.com/tuonili/web-intel-cli",

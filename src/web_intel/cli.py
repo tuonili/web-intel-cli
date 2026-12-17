@@ -598,5 +598,22 @@ def main(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transport
     return EXIT_OK
 
 
+def main_default_mcp(argv: Optional[Sequence[str]] = None, *, transports: Optional[Transports] = None) -> int:
+    """Entry point of the ``web-intel-cli`` console script; returns the process exit code.
+
+    Without arguments it starts the MCP stdio server (same as ``web-intel mcp``), which is how
+    MCP registries and container launchers (Glama, toolsdk-mcp-registry, ``uvx web-intel-cli``)
+    run a server by package name. Any other argument list is forwarded to :func:`main` unchanged,
+    so ``web-intel-cli audit example.com`` or ``web-intel-cli --version`` behave like ``web-intel``.
+    ``argv`` defaults to ``sys.argv[1:]``.
+    """
+    if argv is None:
+        argv = sys.argv[1:]
+    argv = list(argv)
+    if len(argv) == 0:
+        return main(['mcp'], transports=transports)
+    return main(argv, transports=transports)
+
+
 if __name__ == '__main__':  # pragma: no cover
     raise SystemExit(main())
