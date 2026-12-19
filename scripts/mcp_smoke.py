@@ -9,7 +9,7 @@ Usage::
 One MCP session is sent over stdin (``initialize``, ``notifications/initialized``, ``tools/list``,
 ``prompts/list``, ``resources/list``, ``ping``), then stdin is closed. The script checks that stdout
 carries only clean JSON-RPC 2.0 responses (one per request, none for the notification, no errors),
-that all 8 tools, all 3 prompts and the ``b2b-intel://catalog`` resource are listed, and that the
+that all 9 tools, all 3 prompts and the ``b2b-intel://catalog`` resource are listed, and that the
 server exits with code 0 on EOF. No tool is called, so nothing touches the network.
 Exit code: 0 on success, 1 on failure.
 """
@@ -36,6 +36,7 @@ EXPECTED_TOOLS = (
     'web_intel_sitemap',
     'web_intel_rss',
     'web_intel_profile',
+    'web_intel_meta',
 )
 EXPECTED_PROMPTS = ('company_due_diligence', 'ai_readiness_audit', 'email_security_audit')
 EXPECTED_RESOURCES = ('b2b-intel://catalog',)

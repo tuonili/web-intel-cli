@@ -225,6 +225,10 @@ def _run_rss(a: Dict[str, Any], t: Transports) -> List[Record]:
     return cli.run_rss(a['targets'], max_items=a['max_items'], timeout=a['timeout'], transport=t.get('rss'))
 
 
+def _run_meta(a: Dict[str, Any], t: Transports) -> List[Record]:
+    return cli.run_meta(a['targets'], timeout=a['timeout'], concurrency=a['concurrency'], transport=t.get('meta'))
+
+
 TOOLS: Tuple[Tool, ...] = (
     Tool('web_intel_audit', 'audit',
          'One-shot website audit: technology stack and security headers (tech), DNS records with '
@@ -281,6 +285,15 @@ TOOLS: Tuple[Tool, ...] = (
          'Domains or http(s) URLs, e.g. ["example.com"]. A bare domain is fetched as https://<domain>.',
          {'timeout': _timeout(), 'concurrency': _concurrency(4, cli.MAX_AUDIT_CONCURRENCY, 'Targets')},
          _run_profile),
+    Tool('web_intel_meta', 'meta',
+         'Structured page metadata & B2B key-page extraction: title, description, canonical URL, language, '
+         'charset, robots meta, favicon, manifest URL, OpenGraph, Twitter Card, JSON-LD, headings, word '
+         'count, feeds, hreflang alternates, high-signal B2B/product key pages (pricing, docs, careers, '
+         'blog, changelog, status, contact, about, security, privacy, terms), social links and contact '
+         'emails.',
+         'Website URLs or domains, e.g. ["https://example.com"].',
+         {'timeout': _timeout(), 'concurrency': _concurrency(8, 32, 'Targets')},
+         _run_meta),
 )
 TOOLS_BY_NAME: Dict[str, Tool] = {tool.name: tool for tool in TOOLS}
 

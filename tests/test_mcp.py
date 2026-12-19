@@ -36,6 +36,7 @@ EXPECTED_ARGUMENTS = {
     'web_intel_sitemap': {'targets', 'max_results', 'max_depth', 'timeout'},
     'web_intel_rss': {'targets', 'max_items', 'timeout'},
     'web_intel_profile': {'targets', 'timeout', 'concurrency'},
+    'web_intel_meta': {'targets', 'timeout', 'concurrency'},
 }
 
 EXPECTED_PROMPTS = {
@@ -67,11 +68,12 @@ def fake_transports():
         'sitemap': sitemap_transport(),
         'rss': rss_transport(),
         'discover': full_site(),
+        'meta': tech_transport(),
     }
 
 
 def blocked_transports():
-    return {name: blocked_transport() for name in ('tech', 'dns', 'rdap', 'sitemap', 'rss', 'discover')}
+    return {name: blocked_transport() for name in ('tech', 'dns', 'rdap', 'sitemap', 'rss', 'discover', 'meta')}
 
 
 def encode(messages, framed=False):
@@ -159,7 +161,7 @@ class LifecycleTests(McpTestCase):
         self.assertEqual(self.result('initialize')['protocolVersion'], PROTOCOL_VERSION)
 
     def test_version_bumped(self):
-        self.assertEqual(__version__, '0.6.1')
+        self.assertEqual(__version__, '0.7.0')
 
     def test_initialized_notification_has_no_response(self):
         self.assertFalse(self.server.initialized)
@@ -185,7 +187,7 @@ class LifecycleTests(McpTestCase):
 
 
 class ToolsListTests(McpTestCase):
-    def test_lists_eight_tools_with_schemas(self):
+    def test_lists_nine_tools_with_schemas(self):
         tools = self.result('tools/list')['tools']
         self.assertEqual([tool['name'] for tool in tools], list(EXPECTED_ARGUMENTS))
         for tool in tools:
@@ -208,7 +210,7 @@ class ToolsListTests(McpTestCase):
 
     def test_registry_matches_list(self):
         self.assertEqual(set(TOOLS_BY_NAME), set(EXPECTED_ARGUMENTS))
-        self.assertEqual(len(TOOLS), 8)
+        self.assertEqual(len(TOOLS), 9)
 
 
 # --------------------------------------------------------------------------- tools/call
@@ -257,6 +259,13 @@ class ToolsCallTests(McpTestCase):
         [record] = self.records('web_intel_audit', {'targets': ['example.com']})
         self.assertIn(record['status'], ('ok', 'partial'))
         self.assertNotIn('discover', record)
+
+    def test_meta(self):
+        [record] = self.records('web_intel_meta', {'targets': ['https://example.com/']})
+        self.assertEqual(record['status'], 'ok')
+        self.assertEqual(record['title'], 'Example Shop')
+        self.assertIn('hello@acme-widgets.io', record['emails'])
+        self.assertIn('x', record['socialLinks'])
 
     def test_profile(self):
         [record] = self.records('web_intel_profile', {'targets': ['example.com'], 'timeout': 5, 'concurrency': 1})
@@ -313,6 +322,7 @@ class ArgumentForwardingTests(McpTestCase):
             'web_intel_rss': ('run_rss', {'max_items': 50, 'timeout': 15, 'transport': transports['rss']}),
             'web_intel_profile': ('run_audit', {'timeout': 15, 'concurrency': 4, 'transports': transports,
                                                 'include_discover': True}),
+            'web_intel_meta': ('run_meta', {'timeout': 15, 'concurrency': 8, 'transport': transports['meta']}),
         }
         for name, (function, kwargs) in expectations.items():
             with self.subTest(tool=name), mock.patch.object(cli, function, return_value=[]) as run:
@@ -570,7 +580,7 @@ class StdioTests(McpTestCase):
     def check_session(self, responses):
         self.assertEqual([r['id'] for r in responses], [1, 2, 3, 4])
         self.assertEqual(responses[0]['result']['serverInfo']['name'], 'web-intel-mcp')
-        self.assertEqual(len(responses[1]['result']['tools']), 8)
+        self.assertEqual(len(responses[1]['result']['tools']), 9)
         call = responses[2]['result']
         self.assertIs(call['isError'], False)
         self.assertEqual(len(json.loads(call['content'][0]['text'])), 2)
@@ -702,7 +712,7 @@ class CliTests(McpTestCase):
         responses = [json.loads(line) for line in proc.stdout.decode('utf-8').splitlines()]
         self.assertEqual([r.get('id') for r in responses], [1, 2, 3, 4, 5, None, 6])
         self.assertEqual(responses[0]['result']['protocolVersion'], '2024-11-05')
-        self.assertEqual(len(responses[1]['result']['tools']), 8)
+        self.assertEqual(len(responses[1]['result']['tools']), 9)
         self.assertIn('https://tuonili.github.io/b2b-intel/', responses[2]['result']['contents'][0]['text'])
         self.assertIs(responses[3]['result']['isError'], True)
         self.assertEqual(responses[4]['error']['code'], -32601)
@@ -824,7 +834,7 @@ class DefaultMcpEntrypointTests(McpTestCase):
                               text=True, env=CliTests.subprocess_env(self), timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('mcp_smoke: OK', proc.stdout)
-        self.assertIn('8 tools, 3 prompts, 1 resource(s)', proc.stdout)
+        self.assertIn('9 tools, 3 prompts, 1 resource(s)', proc.stdout)
 
 
 # --------------------------------------------------------------------------- Docker

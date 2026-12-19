@@ -1,4 +1,4 @@
-"""Command-line interface: ``web-intel audit|discover|tech|rdap|dns|sitemap|rss|mcp``.
+"""Command-line interface: ``web-intel audit|discover|tech|rdap|dns|sitemap|rss|meta|mcp``.
 
 ``mcp`` runs a zero-dependency Model Context Protocol stdio server exposing the engines as tools.
 
@@ -135,6 +135,14 @@ def run_discover(targets: Sequence[str], timeout: int = 15, concurrency: int = 4
     from .discover.main import run_discover as discover
 
     return discover(targets, transport=transport, timeout=float(timeout), concurrency=concurrency, now=now)
+
+
+def run_meta(targets: Sequence[str], timeout: int = 15, concurrency: int = 8,
+            transport: Optional[Callable[..., Any]] = None) -> List[Record]:
+    """Structured page metadata & B2B key-page extraction (OpenGraph, JSON-LD, headings, pricing/careers/...)."""
+    from .meta.main import run_lookups
+
+    return run_lookups(targets, timeout=timeout, concurrency=concurrency, transport=transport)
 
 
 # --------------------------------------------------------------------------- audit
@@ -318,7 +326,9 @@ def _dispatch(args: argparse.Namespace, transports: Transports) -> List[Record]:
     if args.command == 'sitemap':
         return run_sitemap(args.targets, max_results=args.max_results, max_depth=args.max_depth,
                            timeout=args.timeout, transport=transport)
-    return run_rss(args.targets, max_items=args.max_items, timeout=args.timeout, transport=transport)
+    if args.command == 'rss':
+        return run_rss(args.targets, max_items=args.max_items, timeout=args.timeout, transport=transport)
+    return run_meta(args.targets, timeout=args.timeout, concurrency=args.concurrency, transport=transport)
 
 
 # --------------------------------------------------------------------------- targets
@@ -548,12 +558,23 @@ def build_parser() -> argparse.ArgumentParser:
     rss.add_argument('--max-items', type=_positive_int, default=50, metavar='N',
                      help='maximum items per feed (default: 50)')
 
+    meta = sub.add_parser(
+        'meta', parents=[common], help='structured page metadata & B2B key-page extraction',
+        description='Parse structured page metadata: title, description, canonical URL, language, charset, '
+                    'robots meta, favicon, manifest, OpenGraph, Twitter Card, JSON-LD, headings, word count, '
+                    'feeds, hreflang alternates, high-signal B2B/product key pages (pricing, docs, careers, '
+                    'blog, changelog, status, contact, about, security, privacy, terms), social links and '
+                    'contact emails.')
+    meta.add_argument('targets', nargs='*', metavar='URL')
+    meta.add_argument('--concurrency', type=_positive_int, default=8, metavar='N',
+                      help='parallel requests (default: 8, max 32)')
+
     mcp_parser = sub.add_parser(
         'mcp', help='run a zero-dependency MCP (Model Context Protocol) stdio server',
         description='Run a Model Context Protocol server over stdio (JSON-RPC 2.0, newline-delimited '
                     'or Content-Length framed) for Claude Desktop, Cursor, Windsurf, Cline and other '
                     'MCP clients. Exposes the tools web_intel_audit, web_intel_discover, web_intel_tech, '
-                    'web_intel_rdap, web_intel_dns, web_intel_sitemap, web_intel_rss and '
+                    'web_intel_rdap, web_intel_dns, web_intel_sitemap, web_intel_rss, web_intel_meta and '
                     'web_intel_profile, the b2b-intel://catalog resource and the prompts '
                     'company_due_diligence, ai_readiness_audit and email_security_audit. Client config: '
                     '{"command": "web-intel", "args": ["mcp"]}.')

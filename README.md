@@ -12,6 +12,7 @@ Python standard library (Python 3.9+):
 | `dns`     | DNS records over DNS-over-HTTPS (A, AAAA, MX, TXT, NS, CNAME) with SPF, DMARC and email-provider detection |
 | `sitemap` | URLs from `robots.txt` and XML sitemaps (sitemap indexes, gzip) |
 | `rss`     | Items from RSS, Atom and JSON Feed, with feed auto-discovery from HTML pages |
+| `meta`    | Structured page metadata (OpenGraph, Twitter Card, JSON-LD, headings, feeds, hreflang) and B2B key-page extraction (pricing, docs, careers, blog, ...) |
 | `mcp`     | Zero-dependency MCP (Model Context Protocol) stdio server exposing all of the above as tools (plus `web_intel_profile`) and workflow prompts for AI assistants |
 
 All fetches go through a shared SSRF guard: loopback, private (RFC 1918 / ULA), link-local
@@ -198,6 +199,17 @@ Targets can be feed URLs or regular web pages that advertise a feed.
 web-intel rss https://blog.python.org --max-items 20 --format csv --out posts.csv
 ```
 
+### meta
+
+Structured page metadata and B2B key-page extraction: title, description, canonical URL, language,
+charset, robots meta, favicon, manifest, OpenGraph, Twitter Card, JSON-LD, headings, word count,
+feeds, hreflang alternates, high-signal key pages (pricing, docs, careers, blog, changelog, status,
+contact, about, security, privacy, terms), social links and contact emails.
+
+```bash
+web-intel meta https://example.com --concurrency 8 --format json
+```
+
 ### Batch input
 
 `--targets-file` works with every subcommand. Blank lines and lines starting with `#` are
@@ -263,6 +275,7 @@ Without installing, point `command` at `python3` with `"args": ["-m", "web_intel
 | `web_intel_sitemap` | `targets`, `max_results`, `max_depth`, `timeout` | `web-intel sitemap` |
 | `web_intel_rss` | `targets`, `max_items`, `timeout` | `web-intel rss` |
 | `web_intel_profile` | `targets`, `timeout`, `concurrency` | `web-intel audit --discover` |
+| `web_intel_meta` | `targets`, `timeout`, `concurrency` | `web-intel meta` |
 
 `targets` is a required, non-empty array of strings; the other arguments are optional
 integers with the CLI defaults. Each call returns the JSON records as text content; invalid
